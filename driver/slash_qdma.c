@@ -376,6 +376,7 @@ slash_qdma_lifecycle_submitting(struct slash_qdma_lifecycle_state *state)
  *              today, so the other wakes are redundant.
  * @xfer_state: Submission, result, and quiescence accounting.
  * @accepting_xfers: Whether new transfers may use this queue pair.
+ * @deleting:   Whether deletion has begun and cannot be reversed.
  * @qhndl:     Array of libqdma queue handles, one per queue type
  *              (Q_H2C, Q_C2H, Q_CMPT).  Entries that are not in use
  *              hold the sentinel QDMA_QUEUE_IDX_INVALID.
@@ -391,6 +392,7 @@ struct slash_qdma_qpair_entry {
     wait_queue_head_t xfer_wq;
     struct slash_qdma_lifecycle_state xfer_state;
     bool accepting_xfers;
+    bool deleting;
     unsigned long qhndl[SLASH_QDMA_QTYPE_COUNT];
     u32 dir_mask;
     enum qdma_q_mode mode;
@@ -1512,6 +1514,7 @@ static void slash_qdma_destroy_qdma_device(struct slash_qdma_dev *device)
         xa_for_each(&device->qpairs, index, entry) {
             entry->accepting_xfers = false;
             slash_qdma_lifecycle_begin(&entry->xfer_state);
+            entry->deleting = true;
         }
         mutex_unlock(&device->lock);
 
@@ -2352,6 +2355,11 @@ static int slash_qdma_ioctl_qpair_op_w(struct slash_qdma_dev *qdma_dev,
         mutex_unlock(&qdma_dev->lock);
         goto out_entry;
     }
+    if (entry->deleting && req.op != SLASH_QDMA_QUEUE_OP_DEL) {
+        ret = -ENODEV;
+        mutex_unlock(&qdma_dev->lock);
+        goto out_entry;
+    }
     if (req.op == SLASH_QDMA_QUEUE_OP_START &&
         !slash_qdma_lifecycle_is_quiesced(&entry->xfer_state)) {
         ret = -EBUSY;
@@ -2361,6 +2369,8 @@ static int slash_qdma_ioctl_qpair_op_w(struct slash_qdma_dev *qdma_dev,
     if (req.op != SLASH_QDMA_QUEUE_OP_START) {
         entry->accepting_xfers = false;
         slash_qdma_lifecycle_begin(&entry->xfer_state);
+        if (req.op == SLASH_QDMA_QUEUE_OP_DEL)
+            entry->deleting = true;
     }
     mutex_unlock(&qdma_dev->lock);
 
@@ -2420,7 +2430,7 @@ out_entry:
  * libqdma function pointer:
  *
  *   - START: qdma_queue_start (stop_on_err=true — fail fast)
- *   - STOP:  qdma_queue_stop  (stop_on_err=true — fail fast)
+ *   - STOP:  qdma_queue_stop  (stop_on_err=false — drain every direction)
  *   - DEL:   slash_qdma_queue_remove_safe (stop_on_err=false — best effort,
  *            try to remove as many queues as possible even if one fails);
  *            on success, also removes the entry from the xarray.
@@ -2446,7 +2456,7 @@ static int slash_qdma_ioctl_qpair_op(struct slash_qdma_dev *qdma_dev,
     case SLASH_QDMA_QUEUE_OP_STOP:
         ret = slash_qdma_ioctl_qpair_op_apply(qdma_dev, entry, req,
                                           qdma_queue_stop,
-                                          "stop", true);
+                                          "stop", false);
         break;
     case SLASH_QDMA_QUEUE_OP_DEL:
         /*
@@ -2503,6 +2513,27 @@ static int slash_qdma_ioctl_qpair_op_apply(struct slash_qdma_dev *qdma_dev,
             !slash_qdma_qhndl_is_valid(entry->qhndl[qtype]))
             continue;
 
+        if (req->op == SLASH_QDMA_QUEUE_OP_START ||
+            req->op == SLASH_QDMA_QUEUE_OP_STOP) {
+            struct qdma_q_state state = {0};
+
+            err = qdma_get_queue_state(qdma_dev->qdma_handle,
+                                       entry->qhndl[qtype], &state,
+                                       errbuf, sizeof(errbuf));
+            if (err) {
+                if (stop_on_err)
+                    return err;
+                if (!first_err)
+                    first_err = err;
+                continue;
+            }
+            if ((req->op == SLASH_QDMA_QUEUE_OP_START &&
+                 state.qstate == Q_STATE_ONLINE) ||
+                (req->op == SLASH_QDMA_QUEUE_OP_STOP &&
+                 state.qstate == Q_STATE_ENABLED))
+                continue;
+        }
+
         SLASH_QDMA_OP_DEV_LOG(&qdma_dev->pdev->dev,
                               "qdma_queue_%s start: qid=%u type=%u qhndl=%lu\n",
                               op_name, req->qid, qtype, entry->qhndl[qtype]);
@@ -2525,6 +2556,12 @@ static int slash_qdma_ioctl_qpair_op_apply(struct slash_qdma_dev *qdma_dev,
             SLASH_QDMA_OP_DEV_LOG(&qdma_dev->pdev->dev,
                                   "qdma_queue_%s done: qid=%u type=%u qhndl=%lu\n",
                                   op_name, req->qid, qtype, entry->qhndl[qtype]);
+            if (req->op == SLASH_QDMA_QUEUE_OP_DEL) {
+                mutex_lock(&qdma_dev->lock);
+                entry->qhndl[qtype] = QDMA_QUEUE_IDX_INVALID;
+                entry->dir_mask &= ~dir_bit;
+                mutex_unlock(&qdma_dev->lock);
+            }
         }
     }
 
