@@ -30,6 +30,7 @@
 #include "completion.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
@@ -39,6 +40,8 @@
  * @brief A wakeup channel from the worker threads to the event loop.
  */
 struct completion_signal {
+    /** @brief Held by the daemon and by every detached worker that may raise. */
+    atomic_uint references;
     /** @brief Eventfd raised by workers and cleared by the loop (owning). */
     int fd;
 };
@@ -60,12 +63,29 @@ struct completion_signal *completion_signal_create(void)
         return NULL;
     }
 
+    atomic_init(&completion->references, 1);
+
     return completion;
+}
+
+void completion_signal_get(struct completion_signal *completion)
+{
+    if (completion == NULL) {
+        return;
+    }
+
+    atomic_fetch_add_explicit(&completion->references, 1,
+                              memory_order_relaxed);
 }
 
 void cleanup_completion_signal(struct completion_signal *completion)
 {
     if (completion == NULL) {
+        return;
+    }
+
+    if (atomic_fetch_sub_explicit(&completion->references, 1,
+                                  memory_order_acq_rel) != 1) {
         return;
     }
 

@@ -32,8 +32,20 @@
  * any result.  The eventfd holds a count, so a worker that finishes midway
  * through an inspection leaves it readable and earns a further pass.
  *
- * The signal must outlive every thread that can raise it, so the daemon
- * releases it only after those threads are joined.
+ * The signal must outlive every thread that can raise it.
+ *
+ * @section lifetime Who holds a reference
+ *
+ * The signal is reference counted because a worker can outlive the daemon's
+ * own reference to it.  Registry teardown gives running jobs a bounded time to
+ * finish and then reports @c ETIMEDOUT rather than waiting for a client that
+ * may never let go, so a detached job thread can still be holding the signal
+ * when shutdown reaches this object.
+ *
+ * A holder that is joined before the daemon drops its reference therefore
+ * needs no reference of its own, which is why the design writer and the flash
+ * worker take none.  A detached worker must take one with @ref
+ * completion_signal_get and drop it once it can no longer raise.
  */
 
 #ifndef VRTD_COMPLETION_H
@@ -44,16 +56,25 @@
 struct completion_signal;
 
 /**
- * @brief Create a completion signal.
+ * @brief Create a completion signal holding one reference.
  * @return Heap-allocated signal on success, NULL on failure with errno set.
  */
 struct completion_signal *completion_signal_create(void);
 
 /**
- * @brief Close the eventfd and free the signal.
+ * @brief Take a reference, so the holder may raise the signal.
  *
- * Requires that the event source watching @ref completion_signal_fd has been
- * removed and that every thread which can raise has been joined.
+ * @param completion The signal to reference. May be NULL (no-op).
+ */
+void completion_signal_get(struct completion_signal *completion);
+
+/**
+ * @brief Drop a reference, closing the eventfd once the last one goes.
+ *
+ * The daemon must have removed the event source watching @ref
+ * completion_signal_fd before dropping its own reference.  Workers that still
+ * hold one keep the eventfd open, so their raises stay harmless rather than
+ * writing through a freed pointer.
  *
  * @param completion The signal to release. May be NULL (no-op).
  */
