@@ -12,6 +12,7 @@
 #include "kselftest_harness.h"
 #include "slash_test_helpers.h"
 
+#include <linux/dma-heap.h>
 #include <stdio.h>
 #include <sys/mman.h>
 
@@ -60,6 +61,27 @@ static int qdma_buf_create(int ioctl_fd, uint64_t length, uint32_t *granule,
 	if (transfer_hint)
 		*transfer_hint = req.transfer_hint;
 	return fd;
+}
+
+static int dma_heap_alloc(uint64_t length)
+{
+	struct dma_heap_allocation_data req = {
+		.len = length,
+		.fd_flags = O_RDWR | O_CLOEXEC,
+	};
+	int heap_fd;
+
+	heap_fd = open("/dev/dma_heap/system", O_RDWR);
+	if (heap_fd < 0)
+		return -errno;
+	if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &req) < 0) {
+		int err = -errno;
+
+		close(heap_fd);
+		return err;
+	}
+	close(heap_fd);
+	return req.fd;
 }
 
 /* mmap a buffer fd for CPU access; returns the mapping or MAP_FAILED. */
@@ -273,6 +295,99 @@ TEST_F(qdma, write_read_verify)
 TEST_F(qdma, buf_create_zero_length_returns_einval)
 {
 	EXPECT_EQ(-EINVAL, qdma_buf_create(self->ctl_fd, 0, NULL, NULL));
+}
+
+TEST_F(qdma, buf_import_rejects_short_struct)
+{
+	struct slash_qdma_buf_import req;
+
+	memset(&req, 0, sizeof(req));
+	req.size = offsetof(struct slash_qdma_buf_import, length);
+	EXPECT_EQ(-1, ioctl(self->ctl_fd, SLASH_QDMA_IOCTL_BUF_IMPORT, &req));
+	EXPECT_EQ(EINVAL, errno);
+}
+
+TEST_F(qdma, buf_import_rejects_oversized_struct)
+{
+	struct {
+		struct slash_qdma_buf_import req;
+		uint64_t extra;
+	} ext;
+
+	memset(&ext, 0, sizeof(ext));
+	ext.req.size = sizeof(ext);
+	EXPECT_EQ(-1, ioctl(self->ctl_fd, SLASH_QDMA_IOCTL_BUF_IMPORT,
+			    &ext.req));
+	EXPECT_EQ(E2BIG, errno);
+}
+
+TEST_F(qdma, buf_import_rejects_invalid_flags)
+{
+	struct slash_qdma_buf_import req;
+
+	memset(&req, 0, sizeof(req));
+	req.size = sizeof(req);
+	req.flags = O_NONBLOCK;
+	req.dmabuf_fd = -1;
+	req.length = TRANSFER_SIZE;
+	EXPECT_EQ(-1, ioctl(self->ctl_fd, SLASH_QDMA_IOCTL_BUF_IMPORT, &req));
+	EXPECT_EQ(EINVAL, errno);
+}
+
+TEST_F(qdma, buf_import_rejects_nonzero_reserved_fields)
+{
+	struct slash_qdma_buf_import req;
+
+	memset(&req, 0, sizeof(req));
+	req.size = sizeof(req);
+	req.dmabuf_fd = -1;
+	req.length = TRANSFER_SIZE;
+	req.pad0 = 1;
+	EXPECT_EQ(-1, ioctl(self->ctl_fd, SLASH_QDMA_IOCTL_BUF_IMPORT, &req));
+	EXPECT_EQ(EINVAL, errno);
+
+	req.pad0 = 0;
+	req.reserved[0] = 1;
+	EXPECT_EQ(-1, ioctl(self->ctl_fd, SLASH_QDMA_IOCTL_BUF_IMPORT, &req));
+	EXPECT_EQ(EINVAL, errno);
+}
+
+TEST_F(qdma, buf_import_rejects_range_overflow)
+{
+	EXPECT_EQ(-EINVAL, slash_qdma_buf_import(self->ctl_fd, -1, UINT64_MAX,
+					  2, NULL, NULL));
+}
+
+TEST_F(qdma, buf_import_rejects_bad_fd)
+{
+	EXPECT_EQ(-EBADF, slash_qdma_buf_import(self->ctl_fd, -1, 0,
+					 TRANSFER_SIZE, NULL, NULL));
+}
+
+TEST_F(qdma, buf_import_is_available_on_qpair_fd)
+{
+	bring_up_qpair(_metadata, self, 0x2);
+	EXPECT_EQ(-EBADF, slash_qdma_buf_import(self->io_fd, -1, 0,
+					 TRANSFER_SIZE, NULL, NULL));
+}
+
+TEST_F(qdma, buf_import_rejects_static_dma_heap)
+{
+	int dmabuf_fd;
+	int ret;
+
+	dmabuf_fd = dma_heap_alloc(2 * TRANSFER_SIZE);
+	if (dmabuf_fd == -ENOENT || dmabuf_fd == -ENODEV)
+		SKIP(return, "system dma-heap unavailable (%d)", dmabuf_fd);
+	ASSERT_GE(dmabuf_fd, 0);
+
+	ret = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, TRANSFER_SIZE,
+			      TRANSFER_SIZE + 1, NULL, NULL);
+	EXPECT_EQ(-EINVAL, ret);
+	ret = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, TRANSFER_SIZE,
+			      TRANSFER_SIZE, NULL, NULL);
+	EXPECT_EQ(-EOPNOTSUPP, ret);
+	close(dmabuf_fd);
 }
 
 TEST_F(qdma, buf_create_unaligned_length_returns_einval)

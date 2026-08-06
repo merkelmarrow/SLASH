@@ -530,8 +530,7 @@ programming region (``0x102100000``) over an H2C-only MM queue pair.
 IOCTL Reference
 ---------------
 
-All QDMA control device ioctls use magic byte ``'v'`` (``0x76``) and sequence numbers
-``0x50``-``0x53``.
+All QDMA control device ioctls use magic byte ``'v'`` (``0x76``) and sequence numbers ``0x50`` through ``0x57``. Sequence number ``0x55`` remains reserved.
 
 Every QDMA ioctl returns ``-ENODEV`` immediately if the hardware is shutting down (``hw_shutdown``
 flag set) or the QDMA handle is not open.
@@ -871,6 +870,55 @@ traffic on a single queue.
 
 The ``'v'`` ``0x55`` ioctl number is reserved (it was the removed
 ``SLASH_QDMA_IOCTL_BUF_UNREGISTER``; kernel buffers are now released by closing the fd).
+
+``SLASH_QDMA_IOCTL_BUF_IMPORT``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Imports a logical range of a dma-buf and returns a registered buffer fd. The ioctl may be issued on a QDMA control fd or qpair fd. Only dynamic exporters are accepted. SLASH holds the dma-buf reference until final close. The attachment ends on final close or QDMA device removal.
+
+.. code-block:: c
+
+    #define SLASH_QDMA_IOCTL_BUF_IMPORT _IOWR('v', 0x57, struct slash_qdma_buf_import)
+
+    struct slash_qdma_buf_import {
+        __u32 size;
+        __u32 flags;
+        __s32 dmabuf_fd;
+        __u32 pad0;
+        __u64 offset;
+        __u64 length;
+        __u32 peer2peer;
+        __u32 transfer_hint;
+        __u64 reserved[3];
+    };
+
+The new registered-buffer fd is returned as the ``ioctl()`` return value. ``flags`` accepts only ``O_CLOEXEC``.
+
+**Preconditions:**
+
+- ``size`` must cover ``length`` and must not exceed 64
+- ``pad0`` and ``reserved`` must be zero
+- ``length`` must be non-zero and ``offset + length`` must not overflow
+- the range must fit within the exported dma-buf
+- the exporter must support dynamic mappings
+
+**Return values:**
+
+- ``>= 0`` for the new registered-buffer fd
+- ``-EBADF`` when ``dmabuf_fd`` is not open
+- ``-E2BIG`` when ``size`` exceeds the frozen payload size
+- ``-EFAULT`` when an input or output userspace copy fails
+- ``-EINVAL`` for invalid size, flags, reserved fields, range, or an open fd that is not a dma-buf
+- ``-ENOMEM`` for allocation failure
+- ``-ENODEV`` when the QDMA device is shutting down
+- ``-EOPNOTSUPP`` for a static dma-buf exporter
+- other negative errno values returned by the exporter attachment callback or fd allocation
+
+The ioctl command has a frozen 64-byte payload, so ``struct slash_qdma_buf_import`` is 64 bytes and the encoded command is ``0xc0407657``. Earlier releases spelled the definition with a raw ``_IOC()`` and a separate size constant, which encodes the same value, so the change of spelling is not an ABI change. ``pad0`` and ``reserved`` must be zero. ``offset + length`` must fit within the exported dma-buf. ``transfer_hint`` is ``SLASH_QDMA_TRANSFER_HINT_SINGLE_QPAIR``.
+
+``peer2peer`` reports the attachment state after the exporter has applied its topology policy. It is only meaningful for exporters that clear it, such as amdgpu, which does so when peer-to-peer between the two devices is not routable. An exporter that never inspects the request leaves SLASH's own request echoed back, so a value of 1 does not prove peer-to-peer is in use, and it does not prove that the mapped range remains resident in GPU VRAM.
+
+Closing the original export fd after a successful import is valid. A registered fd that survives QDMA device removal remains safe to close but cannot be used.
 
 ``SLASH_QDMA_QPAIR_IOCTL_TRANSFER``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -54,6 +54,31 @@
 #define SLASH_TEST_BITSTREAM_BASE 0x0000000102100000ULL
 #define SLASH_TEST_BITSTREAM_END 0x0000000142100000ULL
 
+static inline int slash_qdma_buf_import(int ioctl_fd, int dmabuf_fd,
+					uint64_t offset, uint64_t length,
+					uint32_t *peer2peer,
+					uint32_t *transfer_hint)
+{
+	struct slash_qdma_buf_import req = {
+		.size = sizeof(req),
+		.flags = O_CLOEXEC,
+		.dmabuf_fd = dmabuf_fd,
+		.offset = offset,
+		.length = length,
+		.peer2peer = UINT32_MAX,
+		.transfer_hint = UINT32_MAX,
+	};
+	int fd = ioctl(ioctl_fd, SLASH_QDMA_IOCTL_BUF_IMPORT, &req);
+
+	if (fd < 0)
+		return -errno;
+	if (peer2peer)
+		*peer2peer = req.peer2peer;
+	if (transfer_hint)
+		*transfer_hint = req.transfer_hint;
+	return fd;
+}
+
 /* Length of the "DDDD:BB:SS" prefix shared by all PFs of a card. */
 #define SLASH_TEST_BUS_PREFIX_LEN 10
 

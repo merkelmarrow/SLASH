@@ -54,6 +54,7 @@
 #include <linux/bitops.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/file.h>
@@ -65,12 +66,14 @@
 #include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/rwsem.h>
 #include <linux/pci.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/stddef.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
@@ -138,6 +141,8 @@ static inline const void *slash_qdma_uring_cmd_payload(struct io_uring_cmd *cmd)
     offsetofend(struct slash_qdma_qpair_fd_request, flags)
 #define SLASH_QDMA_BUF_CREATE_MIN_SIZE \
     offsetofend(struct slash_qdma_buf_create, length)
+#define SLASH_QDMA_BUF_IMPORT_MIN_SIZE \
+    offsetofend(struct slash_qdma_buf_import, length)
 #define SLASH_QDMA_TRANSFER_MIN_SIZE \
     offsetofend(struct slash_qdma_transfer, count)
 
@@ -805,6 +810,9 @@ struct slash_qdma_buf_ops {
  * @qdma_dev:   Device whose DMA mappings back this buffer (holds a device
  *              reference for the lifetime of the buffer object).
  * @ops:        Backing-specific transfer, mmap, and lifetime operations.
+ * @dmabuf:     Imported dma-buf reference, or NULL for owned pages.
+ * @attach:     Dynamic dma-buf attachment, or NULL for owned pages.
+ * @dmabuf_offset: Start of the registered range in @dmabuf.
  * @length:     Buffer length in bytes (a multiple of @granule).
  * @granule:    Bytes per SGL entry / page (PAGE_SIZE).  Uniform across all
  *              entries, so transfer slices are computed by simple division.
@@ -828,6 +836,9 @@ struct slash_qdma_buf {
     struct kref ref;
     struct slash_qdma_dev *qdma_dev;
     const struct slash_qdma_buf_ops *ops;
+    struct dma_buf *dmabuf;
+    struct dma_buf_attachment *attach;
+    u64 dmabuf_offset;
     u64 length;
     u32 granule;
     unsigned int pages_nr;
@@ -878,11 +889,14 @@ static int slash_qdma_ioctl_qpair_get_fd_w(struct slash_qdma_dev *qdma_dev,
                                            void __user *uarg);
 static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
                                           void __user *uarg);
+static int slash_qdma_ioctl_buf_import_w(struct slash_qdma_dev *qdma_dev,
+                                          void __user *uarg);
 static void slash_qdma_buf_dma_unmap(struct slash_qdma_buf *buf);
 static void slash_qdma_buf_release(struct kref *ref);
 static inline void slash_qdma_buf_get(struct slash_qdma_buf *buf);
 static void slash_qdma_buf_put(struct slash_qdma_buf *buf);
 static const struct slash_qdma_buf_ops slash_qdma_owned_buf_ops;
+static const struct slash_qdma_buf_ops slash_qdma_imported_buf_ops;
 static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg);
 
 static int slash_qdma_qpair_release(struct inode *inode, struct file *file);
@@ -1764,6 +1778,10 @@ static long slash_qdma_fop_ioctl(struct file *file, unsigned int op, unsigned lo
 
     case SLASH_QDMA_IOCTL_BUF_CREATE:
         ret = slash_qdma_ioctl_buf_create_w(qdma_dev, uarg);
+        break;
+
+    case SLASH_QDMA_IOCTL_BUF_IMPORT:
+        ret = slash_qdma_ioctl_buf_import_w(qdma_dev, uarg);
         break;
 
     default:
@@ -3045,6 +3063,25 @@ static struct slash_qdma_buf *slash_qdma_buf_from_file(struct file *file)
     return file->private_data;
 }
 
+/**
+ * slash_qdma_import_move_notify() - Exporter moved an imported buffer.
+ * @attach: The attachment whose backing store has moved.
+ *
+ * Nothing is cached across transfers: each one maps the attachment afresh, so
+ * there is no mapping to invalidate here, only the contract to keep obeying.
+ *
+ * The hook still has to exist, because dma_buf_dynamic_attach() warns on a
+ * NULL move_notify.
+ */
+static void slash_qdma_import_move_notify(struct dma_buf_attachment *attach)
+{
+}
+
+static const struct dma_buf_attach_ops slash_qdma_import_attach_ops = {
+    .allow_peer2peer = true,
+    .move_notify = slash_qdma_import_move_notify,
+};
+
 /* ─────────────────────────────────────────────────────────────────────
  * IOCTL: buffer create
  * ───────────────────────────────────────────────────────────────────── */
@@ -3159,6 +3196,121 @@ static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
 
     fd_install(fd, file);
 
+    return fd;
+}
+
+/**
+ * slash_qdma_ioctl_buf_import_w() - Register a range of an imported dma-buf.
+ * @qdma_dev: Device to attach the dma-buf to.
+ * @uarg:     User pointer to a struct slash_qdma_buf_import.
+ *
+ * Resolves the caller's dma-buf fd, attaches to it dynamically, and returns a
+ * buffer fd naming the requested range.  The attachment is dynamic so the
+ * exporter keeps the right to move the buffer between transfers, which is why
+ * nothing is mapped here and each transfer maps afresh.  Exporters without
+ * pin and unpin are refused, since a range this driver cannot pin for the
+ * duration of a transfer cannot be transferred into safely.
+ *
+ * Reports back whether the attachment is still peer-to-peer capable and which
+ * transfer shape the range supports.
+ *
+ * Return: A buffer fd (>= 0) on success, negative errno on failure.
+ */
+static int slash_qdma_ioctl_buf_import_w(struct slash_qdma_dev *qdma_dev,
+                                         void __user *uarg)
+{
+    struct slash_qdma_buf_import req = {0};
+    struct slash_qdma_buf *buf;
+    struct file *file;
+    struct dma_buf *dmabuf;
+    __u32 user_size;
+    u32 peer2peer = 0;
+    u64 end;
+    int fd, rv;
+
+    if (copy_from_user(&user_size, uarg, sizeof(user_size)))
+        return -EFAULT;
+    if (user_size < SLASH_QDMA_BUF_IMPORT_MIN_SIZE)
+        return -EINVAL;
+    if (user_size > sizeof(req))
+        return -E2BIG;
+    if (copy_from_user(&req, uarg, min_t(size_t, user_size, sizeof(req))))
+        return -EFAULT;
+    if (req.flags & ~O_CLOEXEC || req.pad0 ||
+        memchr_inv(req.reserved, 0, sizeof(req.reserved)) || !req.length ||
+        check_add_overflow(req.offset, req.length, &end))
+        return -EINVAL;
+
+    dmabuf = dma_buf_get(req.dmabuf_fd);
+    if (IS_ERR(dmabuf))
+        return PTR_ERR(dmabuf);
+    if (end > dmabuf->size) {
+        dma_buf_put(dmabuf);
+        return -EINVAL;
+    }
+    if (!dma_buf_is_dynamic(dmabuf)) {
+        dma_buf_put(dmabuf);
+        return -EOPNOTSUPP;
+    }
+
+    buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+    if (!buf) {
+        dma_buf_put(dmabuf);
+        return -ENOMEM;
+    }
+    kref_init(&buf->ref);
+    kref_get(&qdma_dev->ref);
+    buf->qdma_dev = qdma_dev;
+    buf->ops = &slash_qdma_imported_buf_ops;
+    buf->dmabuf = dmabuf;
+    buf->dmabuf_offset = req.offset;
+    buf->length = req.length;
+    INIT_LIST_HEAD(&buf->device_node);
+
+    /* Attaching takes the exporter's reservation, so hold no device lock. */
+    buf->attach = dma_buf_dynamic_attach(dmabuf, &qdma_dev->pdev->dev,
+                                         &slash_qdma_import_attach_ops, buf);
+    rv = PTR_ERR_OR_ZERO(buf->attach);
+    if (rv) {
+        buf->attach = NULL;
+        slash_qdma_buf_put(buf);
+        return rv;
+    }
+    peer2peer = buf->attach->peer2peer;
+
+    mutex_lock(&qdma_dev->lock);
+    if (qdma_dev->hw_shutdown || !qdma_dev->have_qdma_handle)
+        rv = -ENODEV;
+    else
+        list_add_tail(&buf->device_node, &qdma_dev->buffers);
+    mutex_unlock(&qdma_dev->lock);
+    if (rv) {
+        slash_qdma_buf_put(buf);
+        return rv;
+    }
+
+    file = anon_inode_getfile("slash_qdma_dmabuf", &slash_qdma_buf_fops, buf,
+                              O_RDWR | (req.flags & O_CLOEXEC));
+    if (IS_ERR(file)) {
+        rv = PTR_ERR(file);
+        slash_qdma_buf_put(buf);
+        return rv;
+    }
+    fd = get_unused_fd_flags(req.flags & O_CLOEXEC);
+    if (fd < 0) {
+        fput(file);
+        return fd;
+    }
+
+    req.size = sizeof(req);
+    req.peer2peer = peer2peer;
+    req.transfer_hint = SLASH_QDMA_TRANSFER_HINT_SINGLE_QPAIR;
+    if (copy_to_user(uarg, &req, user_size)) {
+        put_unused_fd(fd);
+        fput(file);
+        return -EFAULT;
+    }
+    fd_install(fd, file);
     return fd;
 }
 
@@ -3319,6 +3471,52 @@ static const struct slash_qdma_buf_ops slash_qdma_owned_buf_ops = {
     .mmap = slash_qdma_owned_mmap,
     .detach = slash_qdma_owned_detach,
     .release = slash_qdma_owned_release,
+};
+
+/*
+ * Imported dma-buf ranges.
+ *
+ * Registration attaches dynamically and maps nothing, so the exporter keeps
+ * the right to move the buffer at will.  No transfer path exists yet, so the
+ * check hook refuses every transfer and the two preparation slots stay empty.
+ */
+static int slash_qdma_imported_xfer_check(struct slash_qdma_buf *buf,
+                                          const struct slash_qdma_subxfer *desc,
+                                          enum slash_qdma_xfer_mode mode,
+                                          u32 count)
+{
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    return -EOPNOTSUPP;
+}
+
+static int slash_qdma_imported_mmap(struct slash_qdma_buf *buf,
+                                    struct vm_area_struct *vma)
+{
+    (void)buf;
+    (void)vma;
+    return -EOPNOTSUPP;
+}
+
+static void slash_qdma_imported_detach(struct slash_qdma_buf *buf)
+{
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    if (buf->attach) {
+        dma_buf_detach(buf->dmabuf, buf->attach);
+        buf->attach = NULL;
+    }
+}
+
+static void slash_qdma_imported_release(struct slash_qdma_buf *buf)
+{
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    dma_buf_put(buf->dmabuf);
+}
+
+static const struct slash_qdma_buf_ops slash_qdma_imported_buf_ops = {
+    .xfer_check = slash_qdma_imported_xfer_check,
+    .mmap = slash_qdma_imported_mmap,
+    .detach = slash_qdma_imported_detach,
+    .release = slash_qdma_imported_release,
 };
 
 /**
@@ -4079,6 +4277,9 @@ static long slash_qdma_qpair_ioctl(struct file *file,
     switch (cmd) {
     case SLASH_QDMA_IOCTL_BUF_CREATE:
         return slash_qdma_ioctl_buf_create_w(ctx->qdma_dev,
+                                             (void __user *)arg);
+    case SLASH_QDMA_IOCTL_BUF_IMPORT:
+        return slash_qdma_ioctl_buf_import_w(ctx->qdma_dev,
                                              (void __user *)arg);
     case SLASH_QDMA_QPAIR_IOCTL_TRANSFER:
         return slash_qdma_qpair_transfer(file, (void __user *)arg);

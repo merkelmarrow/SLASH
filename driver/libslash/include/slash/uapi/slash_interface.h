@@ -330,6 +330,32 @@ struct slash_qdma_buf_create {
 };
 
 /**
+ * @brief Import a dma-buf range and return a registered buffer fd.
+ *
+ * The imported dma-buf reference lives until final close. The
+ * dynamic attachment ends on final close or QDMA device removal. Only dynamic
+ * exporters are accepted. The logical buffer begins at \@offset and spans
+ * \@length bytes. One synchronous C2H transfer is supported. H2C, mmap, batch
+ * transfer, and io_uring are not supported.
+ */
+struct slash_qdma_buf_import {
+    __u32 size;          /**< Struct size for ABI versioning. */
+    __u32 flags;         /**< [in] File descriptor flags. Only O_CLOEXEC is honoured. */
+    __s32 dmabuf_fd;     /**< [in] Exported dma-buf fd. */
+    __u32 pad0;          /**< Padding for natural alignment. */
+    __u64 offset;        /**< [in] Logical range start within the dma-buf. */
+    __u64 length;        /**< [in] Logical range length. */
+    __u32 peer2peer;     /**< [out] Non-zero if the attachment remains peer-capable.
+                          *   Only meaningful for exporters that clear it, such as
+                          *   amdgpu, which does so when p2p between the two devices
+                          *   is not routable. An exporter that never inspects the
+                          *   request leaves this driver's own request echoed back,
+                          *   so a value of 1 does not prove p2p is in use. */
+    __u32 transfer_hint; /**< [out] enum slash_qdma_transfer_hint. */
+    __u64 reserved[3];   /**< [in] Must be zero. */
+};
+
+/**
  * @brief One per-queue-pair sub-transfer within a transfer batch.
  *
  * Moves \@length bytes between the kernel buffer named by \@buf_fd at
@@ -394,6 +420,9 @@ struct slash_qdma_transfer {
  * control device); returns the number of bytes transferred.
  */
 #define SLASH_QDMA_QPAIR_IOCTL_TRANSFER _IOWR('v', 0x56, struct slash_qdma_transfer)
+
+/** Import a dma-buf range and return its registered buffer fd. */
+#define SLASH_QDMA_IOCTL_BUF_IMPORT    _IOWR('v', 0x57, struct slash_qdma_buf_import)
 
 /**
  * io_uring command opcode (SQE cmd_op) for an asynchronous buffer transfer
