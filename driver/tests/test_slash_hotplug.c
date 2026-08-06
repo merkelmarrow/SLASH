@@ -28,6 +28,7 @@
  */
 
 #include "kselftest_harness.h"
+#include "dmabuf_test_helpers.h"
 #include "slash_test_helpers.h"
 
 #include <slash/uapi/slash_hotplug.h>
@@ -665,6 +666,56 @@ TEST_F(hotplug, remove_pf1_with_completed_buffer_vma)
 	munmap(map, create.length);
 	close(buf_fd);
 	close(io_fd);
+	close(qdma_fd);
+
+	ASSERT_EQ(0, ioctl(self->hp_fd, SLASH_HOTPLUG_IOCTL_RESCAN));
+	EXPECT_EQ(0, poll_accelerators_present(self->accels, self->n_accels,
+					       NODE_RECOVERY_TIMEOUT_S));
+}
+
+TEST_F(hotplug, remove_pf1_detaches_imported_dmabuf)
+{
+	uint32_t peer2peer = 0;
+	uint32_t transfer_hint = UINT32_MAX;
+	struct stat dmabuf_stat;
+	int base_attachments;
+	int dmabuf_fd;
+	int qdma_fd;
+	int buf_fd;
+
+	if (getenv("SLASH_TEST_DESTRUCTIVE") == NULL)
+		SKIP(return, "remove PF1 with an imported dma-buf. "
+		     "set SLASH_TEST_DESTRUCTIVE=1 to run");
+
+	dmabuf_fd = slash_test_amdgpu_dmabuf_alloc(4096);
+	if (dmabuf_fd == -ENOENT)
+		SKIP(return, "amdgpu render node unavailable");
+	ASSERT_GE(dmabuf_fd, 0);
+	ASSERT_EQ(0, fstat(dmabuf_fd, &dmabuf_stat));
+	base_attachments = slash_test_dma_buf_attachment_count(
+		dmabuf_stat.st_ino);
+	ASSERT_GE(base_attachments, 0);
+
+	qdma_fd = open(self->accels[0].qdma_identity.devpath, O_RDWR);
+	ASSERT_GE(qdma_fd, 0);
+	buf_fd = slash_qdma_buf_import(qdma_fd, dmabuf_fd, 0, 4096,
+				       &peer2peer, &transfer_hint);
+	ASSERT_GE(buf_fd, 0);
+	EXPECT_EQ(1, peer2peer);
+	EXPECT_EQ(SLASH_QDMA_TRANSFER_HINT_SINGLE_QPAIR, transfer_hint);
+	EXPECT_EQ(base_attachments + 1,
+		  slash_test_dma_buf_attachment_count(dmabuf_stat.st_ino));
+	close(dmabuf_fd);
+
+	ASSERT_EQ(0, hp_ioctl_bdf(self->hp_fd, SLASH_HOTPLUG_IOCTL_REMOVE,
+				  self->accels[0].pf1_bdf));
+	EXPECT_EQ(0, poll_slash_absent(self->accels[0].qdma_identity.sysfs_name,
+				       NODE_RECOVERY_TIMEOUT_S));
+	EXPECT_EQ(base_attachments,
+		  slash_test_dma_buf_attachment_count(dmabuf_stat.st_ino));
+	close(buf_fd);
+	EXPECT_EQ(-ENOENT,
+		  slash_test_dma_buf_attachment_count(dmabuf_stat.st_ino));
 	close(qdma_fd);
 
 	ASSERT_EQ(0, ioctl(self->hp_fd, SLASH_HOTPLUG_IOCTL_RESCAN));

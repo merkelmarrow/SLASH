@@ -16,6 +16,7 @@
 #define SLASH_COMPAT_H
 
 #include <linux/device.h>
+#include <linux/dma-resv.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/timer.h>
@@ -42,6 +43,43 @@ static inline struct class *slash_class_create(const char *name)
     return class_create(name);
 #else
     return class_create(THIS_MODULE, name);
+#endif
+}
+
+/*
+ * Waiting for a dma_resv to go idle, which is what a writer has to do.
+ *
+ * DMA_RESV_USAGE_READ is the widest usage, not a read-only one, and
+ * dma_resv_wait_timeout() takes every fence at or below the usage it is
+ * given. So this waits for readers and writers alike, including the write
+ * fences this driver publishes itself. Nothing here distinguishes our own
+ * fences from anyone else's, so two transfers into one dma-buf serialise.
+ *
+ * The usage enum arrived in v5.19, so the older form below is what runs on the
+ * v5.15 to v5.18 kernels this driver supports, not a fallback for an exotic
+ * configuration. The bool argument means the same thing the enum does here,
+ * every fence rather than writers only.
+ *
+ * Probed separately from the fence-list API, so that a kernel backporting one
+ * without the other still picks a working form for each.
+ */
+static inline long slash_dma_resv_wait_all(struct dma_resv *resv, bool intr,
+                                           unsigned long timeout)
+{
+#if defined(SLASH_HAVE_DMA_RESV_USAGE)
+    return dma_resv_wait_timeout(resv, DMA_RESV_USAGE_READ, intr, timeout);
+#else
+    return dma_resv_wait_timeout(resv, true, intr, timeout);
+#endif
+}
+
+/* The same question as slash_dma_resv_wait_all(), asked without blocking. */
+static inline bool slash_dma_resv_is_idle(struct dma_resv *resv)
+{
+#if defined(SLASH_HAVE_DMA_RESV_USAGE)
+    return dma_resv_test_signaled(resv, DMA_RESV_USAGE_READ);
+#else
+    return dma_resv_test_signaled(resv, true);
 #endif
 }
 

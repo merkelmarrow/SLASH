@@ -9,7 +9,8 @@ CFLAGS   += -I../libslash/include
 
 TESTS    := test_slash_ctldev test_slash_qdma test_slash_hotplug
 
-HEADERS  := kselftest.h kselftest_harness.h slash_test_helpers.h \
+HEADERS  := kselftest.h kselftest_harness.h dmabuf_test_helpers.h \
+            slash_test_helpers.h \
             ../libslash/include/slash/uapi/slash_interface.h \
             ../libslash/include/slash/uapi/slash_hotplug.h
 

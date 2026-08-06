@@ -453,7 +453,8 @@ qid, the direction and which sub-transfer stalled. The queue pair is left stoppe
 
 The optional ``io_uring`` command remains asynchronous, and the same escalation applies to it.
 
-Owned buffers may complete partially and return the number of bytes transferred.
+Owned buffers may complete partially and return the number of bytes transferred. Imported dma-bufs
+require exact completion and return ``-EIO`` for a short transfer.
 
 The buffer offset must be aligned to the buffer's page granule.  The transfer
 length is an exact byte count: it must be non-zero and may end within the final
@@ -916,6 +917,8 @@ The new registered-buffer fd is returned as the ``ioctl()`` return value. ``flag
 
 The ioctl command has a frozen 64-byte payload, so ``struct slash_qdma_buf_import`` is 64 bytes and the encoded command is ``0xc0407657``. Earlier releases spelled the definition with a raw ``_IOC()`` and a separate size constant, which encodes the same value, so the change of spelling is not an ABI change. ``pad0`` and ``reserved`` must be zero. ``offset + length`` must fit within the exported dma-buf. ``transfer_hint`` is ``SLASH_QDMA_TRANSFER_HINT_SINGLE_QPAIR``.
 
+Imported buffers support one synchronous C2H transfer. SLASH takes the dma-buf reservation, and while holding it maps the attachment with ``DMA_FROM_DEVICE``. Waiting for the exporter's existing fences happens with the reservation released, since the exporter needs it to move or free the buffer, and the reservation must be idle again on return before the mapping is accepted. The reservation is then dropped for the QDMA submission, which requires exact completion, and retaken only to unmap. H2C, mmap, batch transfer, and io_uring return ``-EOPNOTSUPP``.
+
 ``peer2peer`` reports the attachment state after the exporter has applied its topology policy. It is only meaningful for exporters that clear it, such as amdgpu, which does so when peer-to-peer between the two devices is not routable. An exporter that never inspects the request leaves SLASH's own request echoed back, so a value of 1 does not prove peer-to-peer is in use, and it does not prove that the mapped range remains resident in GPU VRAM.
 
 Closing the original export fd after a successful import is valid. A registered fd that survives QDMA device removal remains safe to close but cannot be used.
@@ -923,13 +926,11 @@ Closing the original export fd after a successful import is valid. A registered 
 ``SLASH_QDMA_QPAIR_IOCTL_TRANSFER``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Performs a DMA transfer batch using kernel buffers. Unlike ``read``/``write``/``pread``/``pwrite``,
+Performs DMA using registered buffers. Unlike ``read``/``write``/``pread``/``pwrite``,
 this ioctl is issued on a **queue-pair I/O fd** (from ``SLASH_QDMA_IOCTL_QPAIR_GET_FD``), not the
 control device. The transfer carries an array of per-qpair sub-transfers; sub-transfers that target
-distinct queue pairs are submitted **concurrently** (all but the last asynchronously, the last
-blocking, then awaited), so a single ioctl can drive both NoC channels in parallel. No pages are
-allocated or DMA-mapped on this path — that work was amortised at ``BUF_CREATE`` time — so each
-sub-transfer syncs and submits the cached, pre-DMA-mapped SGL slice directly.
+distinct queue pairs are submitted **concurrently** for owned-page buffers. Imported buffers accept
+only one synchronous C2H sub-transfer and map their attachment around that request.
 
 **Interface:**
 
@@ -940,7 +941,7 @@ sub-transfer syncs and submits the cached, pre-DMA-mapped SGL slice directly.
     struct slash_qdma_subxfer {
         __u32 qpair_index; /* [in] Index into the fd's bound qpairs */
         __u32 direction;   /* [in] 1=H2C (write), 2=C2H (read) */
-        __s32 buf_fd;      /* [in] Kernel buffer fd from BUF_CREATE */
+        __s32 buf_fd;      /* [in] Registered fd from BUF_CREATE or BUF_IMPORT */
         __u32 pad0;        /* padding */
         __u64 buf_offset;  /* [in] Byte offset within the buffer */
         __u64 dev_addr;    /* [in] Device-side (endpoint) address */
@@ -960,12 +961,11 @@ across all sub-transfers is returned as the ``ioctl()`` return value (not as a s
 
 - ``size`` must cover at least ``count`` (the trailing header field) — otherwise ``-EINVAL``
 - ``count`` must be in ``[1, SLASH_QDMA_FD_MAX_QPAIRS]``
-- each sub-transfer's ``qpair_index`` must be ``< `` the number of qpairs the fd owns
+- each sub-transfer's ``qpair_index`` must be ``<`` the number of qpairs the fd owns
 - each ``direction`` must be 1 (H2C) or 2 (C2H) and must be enabled on the selected queue pair
-- each ``buf_fd`` must be a buffer fd (from ``BUF_CREATE``) bound to the same device as this qpair fd
-- each ``buf_offset`` must be aligned to the buffer's page granule; ``length`` is an exact byte count,
-  must be non-zero and ``<= UINT_MAX``, may end within the final page, and ``buf_offset + length``
-  must not exceed the buffer length
+- each ``buf_fd`` must be a registered buffer fd bound to the same device as this qpair fd
+- owned-page offsets must be page-aligned while imported offsets may be arbitrary
+- ``length`` must be non-zero and ``<= UINT_MAX``, and ``buf_offset + length`` must fit within the registered range
 
 **Return values:**
 
@@ -976,6 +976,10 @@ across all sub-transfers is returned as the ``ioctl()`` return value (not as a s
   a SLASH buffer or belongs to another device, or an out-of-range / misaligned slice
 - ``-ENODEV`` — device shutting down or the requested direction is not enabled on the qpair
 - ``-ENXIO`` — no completion arrived for ten seconds, so the queue pair was stopped
+- ``-EOPNOTSUPP`` — an imported buffer was used for H2C, batch, or io_uring
+- ``-ENOMEM`` — imported attachment or transfer-SGL allocation failed
+- ``-EIO`` — an imported mapping was incomplete or QDMA completed fewer bytes than requested
+- Other negative errno from dma-buf mapping or dependency waiting
 - Other negative errno from libqdma's ``qdma_request_submit()`` (the first sub-transfer error wins)
 
 An optional asynchronous form of this transfer is exposed via ``io_uring`` ``uring_cmd`` (opcode

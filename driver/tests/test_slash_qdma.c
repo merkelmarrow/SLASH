@@ -9,6 +9,7 @@
  * docs/reference/kernel-abi/index.rst for the spec.
  */
 
+#include "dmabuf_test_helpers.h"
 #include "kselftest_harness.h"
 #include "slash_test_helpers.h"
 
@@ -387,6 +388,165 @@ TEST_F(qdma, buf_import_rejects_static_dma_heap)
 	ret = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, TRANSFER_SIZE,
 			      TRANSFER_SIZE, NULL, NULL);
 	EXPECT_EQ(-EOPNOTSUPP, ret);
+	close(dmabuf_fd);
+}
+
+TEST_F(qdma, buf_import_amdgpu_lifecycle)
+{
+	uint32_t peer2peer = 0;
+	uint32_t transfer_hint = UINT32_MAX;
+	struct slash_qdma_transfer batch;
+	struct stat dmabuf_stat;
+	int base_attachments;
+	int dmabuf_fd = -1;
+	int ctl_buf_fd = -1;
+	int io_buf_fd = -1;
+	void *map;
+	long ret;
+
+	dmabuf_fd = slash_test_amdgpu_dmabuf_alloc(2 * TRANSFER_SIZE);
+	if (dmabuf_fd == -ENOENT)
+		SKIP(return, "amdgpu render node unavailable");
+	ASSERT_GE(dmabuf_fd, 0);
+	ASSERT_EQ(0, fstat(dmabuf_fd, &dmabuf_stat));
+	base_attachments = slash_test_dma_buf_attachment_count(
+		dmabuf_stat.st_ino);
+	ASSERT_GE(base_attachments, 0);
+
+	ctl_buf_fd = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, 1,
+				     TRANSFER_SIZE, &peer2peer,
+				     &transfer_hint);
+	ASSERT_GE(ctl_buf_fd, 0);
+	EXPECT_EQ(1, peer2peer);
+	EXPECT_EQ(SLASH_QDMA_TRANSFER_HINT_SINGLE_QPAIR, transfer_hint);
+
+	ret = slash_qpair_add(self->ctl_fd, 0, 0x2, &self->qid);
+	EXPECT_EQ(0, ret);
+	if (ret)
+		goto out;
+	self->qpair_added = 1;
+	ret = slash_qpair_op(self->ctl_fd, self->qid,
+			     SLASH_QDMA_QUEUE_OP_START);
+	EXPECT_EQ(0, ret);
+	if (ret)
+		goto out;
+	self->qpair_started = 1;
+	self->io_fd = slash_qpair_get_fd(self->ctl_fd, self->qid, O_CLOEXEC);
+	EXPECT_GE(self->io_fd, 0);
+	if (self->io_fd < 0)
+		goto out;
+	io_buf_fd = slash_qdma_buf_import(self->io_fd, dmabuf_fd, TRANSFER_SIZE,
+				    TRANSFER_SIZE, NULL, NULL);
+	EXPECT_GE(io_buf_fd, 0);
+	if (io_buf_fd < 0)
+		goto out;
+	EXPECT_EQ(base_attachments + 2,
+		  slash_test_dma_buf_attachment_count(dmabuf_stat.st_ino));
+	close(dmabuf_fd);
+	dmabuf_fd = -1;
+
+	map = mmap(NULL, TRANSFER_SIZE, PROT_READ, MAP_SHARED, ctl_buf_fd, 0);
+	EXPECT_EQ(MAP_FAILED, map);
+	EXPECT_EQ(EOPNOTSUPP, errno);
+	ret = qdma_buf_transfer(self->io_fd, ctl_buf_fd, 0,
+				SLASH_TEST_HBM_BASE, TRANSFER_SIZE,
+				SLASH_QDMA_XFER_C2H);
+	EXPECT_EQ(TRANSFER_SIZE, ret);
+
+	ret = qdma_buf_transfer(self->io_fd, ctl_buf_fd, 0,
+				SLASH_TEST_HBM_BASE, TRANSFER_SIZE,
+				SLASH_QDMA_XFER_H2C);
+	EXPECT_EQ(-1, ret);
+	EXPECT_EQ(EOPNOTSUPP, errno);
+
+	ret = qdma_buf_transfer(self->io_fd, ctl_buf_fd, 1,
+				SLASH_TEST_HBM_BASE, TRANSFER_SIZE,
+				SLASH_QDMA_XFER_C2H);
+	EXPECT_EQ(-1, ret);
+	EXPECT_EQ(EINVAL, errno);
+
+	memset(&batch, 0, sizeof(batch));
+	batch.size = sizeof(batch);
+	batch.count = 2;
+	batch.xfers[0].direction = SLASH_QDMA_XFER_C2H;
+	batch.xfers[0].buf_fd = ctl_buf_fd;
+	batch.xfers[0].dev_addr = SLASH_TEST_HBM_BASE;
+	batch.xfers[0].length = TRANSFER_SIZE;
+	batch.xfers[1] = batch.xfers[0];
+	EXPECT_EQ(-1, ioctl(self->io_fd,
+			    SLASH_QDMA_QPAIR_IOCTL_TRANSFER, &batch));
+	EXPECT_EQ(EOPNOTSUPP, errno);
+
+	close(io_buf_fd);
+	io_buf_fd = -1;
+	EXPECT_EQ(base_attachments + 1,
+		  slash_test_dma_buf_attachment_count(dmabuf_stat.st_ino));
+	close(ctl_buf_fd);
+	ctl_buf_fd = -1;
+	EXPECT_EQ(-ENOENT,
+		  slash_test_dma_buf_attachment_count(dmabuf_stat.st_ino));
+	return;
+
+out:
+	if (io_buf_fd >= 0)
+		close(io_buf_fd);
+	if (ctl_buf_fd >= 0)
+		close(ctl_buf_fd);
+	if (dmabuf_fd >= 0)
+		close(dmabuf_fd);
+}
+
+TEST_F(qdma, buf_import_amdgpu_c2h_content)
+{
+	uint8_t *dmabuf_map;
+	uint8_t *owned_map;
+	int dmabuf_fd;
+	int imported_fd;
+	int owned_fd;
+
+	dmabuf_fd = slash_test_amdgpu_dmabuf_alloc_domain(
+		2 * TRANSFER_SIZE, AMDGPU_GEM_DOMAIN_GTT);
+	if (dmabuf_fd == -ENOENT)
+		SKIP(return, "amdgpu render node unavailable");
+	ASSERT_GE(dmabuf_fd, 0);
+	dmabuf_map = mmap(NULL, 2 * TRANSFER_SIZE, PROT_READ | PROT_WRITE,
+			  MAP_SHARED, dmabuf_fd, 0);
+	ASSERT_NE(MAP_FAILED, dmabuf_map);
+	ASSERT_EQ(0, slash_dma_buf_sync(dmabuf_fd,
+					DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE));
+	memset(dmabuf_map, 0xa5, 2 * TRANSFER_SIZE);
+	ASSERT_EQ(0, slash_dma_buf_sync(dmabuf_fd,
+					DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE));
+
+	imported_fd = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, 1,
+					    TRANSFER_SIZE, NULL, NULL);
+	ASSERT_GE(imported_fd, 0);
+	bring_up_qpair(_metadata, self, 0x2);
+	owned_fd = qdma_buf_create(self->io_fd, TRANSFER_SIZE, NULL, NULL);
+	ASSERT_GE(owned_fd, 0);
+	owned_map = qdma_buf_map(owned_fd, TRANSFER_SIZE);
+	ASSERT_NE(MAP_FAILED, owned_map);
+
+	ASSERT_EQ(TRANSFER_SIZE,
+		  qdma_buf_transfer(self->io_fd, owned_fd, 0,
+				    SLASH_TEST_HBM_BASE, TRANSFER_SIZE,
+				    SLASH_QDMA_XFER_C2H));
+	ASSERT_EQ(TRANSFER_SIZE,
+		  qdma_buf_transfer(self->io_fd, imported_fd, 0,
+				    SLASH_TEST_HBM_BASE, TRANSFER_SIZE,
+				    SLASH_QDMA_XFER_C2H));
+	ASSERT_EQ(0, slash_dma_buf_sync(dmabuf_fd,
+					DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ));
+	EXPECT_EQ(0xa5, dmabuf_map[0]);
+	EXPECT_EQ(0, memcmp(owned_map, dmabuf_map + 1, TRANSFER_SIZE));
+	EXPECT_EQ(0xa5, dmabuf_map[TRANSFER_SIZE + 1]);
+	ASSERT_EQ(0, slash_dma_buf_sync(dmabuf_fd,
+					DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ));
+
+	munmap(owned_map, TRANSFER_SIZE);
+	close(owned_fd);
+	close(imported_fd);
+	munmap(dmabuf_map, 2 * TRANSFER_SIZE);
 	close(dmabuf_fd);
 }
 

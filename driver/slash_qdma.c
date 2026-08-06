@@ -56,9 +56,11 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-resv.h>
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
@@ -68,6 +70,7 @@
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/rwsem.h>
+#include <linux/scatterlist.h>
 #include <linux/pci.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -242,6 +245,18 @@ static inline const void *slash_qdma_uring_cmd_payload(struct io_uring_cmd *cmd)
 #ifndef SLASH_QDMA_TIMING
 #define SLASH_QDMA_TIMING 0
 #endif
+
+/*
+ * Slice length for waiting on an imported dma-buf's existing fences before a
+ * transfer starts.  There is no overall budget, because a correct transfer
+ * into a heavily used exporter buffer can legitimately wait a long time and
+ * failing it against a clock would turn a slow peer into a transfer error.
+ * What bounds the wait is that it is interruptible, so any signal ends it, and
+ * that every slice re-reads hw_shutdown, so device teardown ends it within one
+ * slice.  A fence that never signals at all is a bug in the exporter, and a
+ * DRM exporter's scheduler force-signals one at its own job timeout.
+ */
+#define SLASH_QDMA_RESV_WAIT_MSEC 100
 
 /* Forward declaration; full definition follows. */
 struct slash_qdma_dev;
@@ -3329,6 +3344,8 @@ static int slash_qdma_ioctl_buf_import_w(struct slash_qdma_dev *qdma_dev,
  * @start_entry:    First page index of the buffer slice being transferred.
  * @n_entries:      Number of pages in the slice (for the DMA sync).
  * @xfer_sgl:       Optional per-transfer SGL copy with a clipped final entry.
+ * @import_sgt:      Temporary imported attachment mapping.
+ * @import_dir:      DMA direction used for @import_sgt.
  * @bytes_done:     Bytes transferred, filled on completion.
  * @err:            Negative errno if the sub-transfer failed, else 0.
  * @callback_result: True when the result came from libqdma's callback.
@@ -3356,6 +3373,8 @@ struct slash_qdma_xfer_req {
     u64 start_entry;
     u64 n_entries;
     struct qdma_sw_sg *xfer_sgl;
+    struct sg_table *import_sgt;
+    enum dma_data_direction import_dir;
     unsigned int bytes_done;
     int err;
     bool callback_result;
@@ -3474,19 +3493,198 @@ static const struct slash_qdma_buf_ops slash_qdma_owned_buf_ops = {
 };
 
 /*
- * Imported dma-buf ranges.
+ * Imported dma-buf transfers.
  *
- * Registration attaches dynamically and maps nothing, so the exporter keeps
- * the right to move the buffer at will.  No transfer path exists yet, so the
- * check hook refuses every transfer and the two preparation slots stay empty.
+ * The exporter's reservation lock is held only for work that finishes on its
+ * own: map the attachment and read the addresses out of it.  Waiting for the
+ * fences already on the reservation happens with it dropped, and it is dropped
+ * again before the transfer is submitted.  So no lock of ours is ever taken
+ * underneath it, and no wait of ours ever happens underneath it.
  */
+
 static int slash_qdma_imported_xfer_check(struct slash_qdma_buf *buf,
                                           const struct slash_qdma_subxfer *desc,
                                           enum slash_qdma_xfer_mode mode,
                                           u32 count)
 {
     lockdep_assert_not_held(&buf->qdma_dev->lock);
-    return -EOPNOTSUPP;
+    if (mode != SLASH_QDMA_XFER_MODE_IOCTL || count != 1)
+        return -EOPNOTSUPP;
+    if (desc->direction != SLASH_QDMA_XFER_C2H)
+        return -EOPNOTSUPP;
+    if (desc->buf_offset > buf->length ||
+        desc->length > buf->length - desc->buf_offset)
+        return -EINVAL;
+    return 0;
+}
+
+/*
+ * Interpret one slice of the reservation wait.  A slice timing out is not an
+ * error on its own, since the caller re-checks the reservation and waits
+ * again, but it is the point at which a device already going down gives up.
+ *
+ * Return: negative errno to abandon the transfer, 0 to keep waiting.
+ */
+static int slash_qdma_resv_wait_result(long wait, bool shutting_down)
+{
+    if (wait < 0)
+        return (int)wait;
+    if (!wait && shutting_down)
+        return -ENODEV;
+    return 0;
+}
+
+/**
+ * slash_qdma_imported_xfer_prep() - Map an imported range for one transfer.
+ * @buf:  Imported buffer.
+ * @desc: The requested sub-transfer.
+ * @xr:   Sub-transfer to fill in.
+ *
+ * Maps the attachment and builds an SGL over the requested part of it.
+ * Waiting for the exporter's other users happens with the reservation
+ * released, so a busy buffer does not block that exporter's unrelated work.
+ *
+ * Return: 0 with @xr ready to submit, or negative errno with nothing held.
+ */
+static int slash_qdma_imported_xfer_prep(
+    struct slash_qdma_buf *buf, const struct slash_qdma_subxfer *desc,
+    struct slash_qdma_xfer_req *xr)
+{
+    struct dma_resv *resv = buf->dmabuf->resv;
+    struct scatterlist *sg;
+    u64 skip = buf->dmabuf_offset + desc->buf_offset;
+    u64 remaining = desc->length;
+    unsigned int n = 0;
+    long wait;
+    int i, rv;
+
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    if (!buf->attach)
+        return -ENODEV;
+    xr->import_dir = DMA_FROM_DEVICE;
+    rv = dma_resv_lock_interruptible(resv, NULL);
+    if (rv)
+        return rv;
+    /*
+     * The exporter needs the reservation to move or free the buffer, so unlock
+     * to wait, and require the reservation to be idle again on the way back.
+     */
+    for (;;) {
+        if (slash_dma_resv_is_idle(resv)) {
+            xr->import_sgt = dma_buf_map_attachment(buf->attach,
+                                                    xr->import_dir);
+            if (IS_ERR(xr->import_sgt)) {
+                rv = PTR_ERR(xr->import_sgt);
+                xr->import_sgt = NULL;
+                goto err_unlock;
+            }
+            /* Mapping can queue a move of its own, so ask again. */
+            if (slash_dma_resv_is_idle(resv))
+                break;
+            dma_buf_unmap_attachment(buf->attach, xr->import_sgt,
+                                     xr->import_dir);
+            xr->import_sgt = NULL;
+        }
+        dma_resv_unlock(resv);
+
+        /*
+         * These fences belong to the exporter's other users, so the wait has
+         * to be interruptible or a stuck peer leaves an unkillable task.
+         */
+        wait = slash_dma_resv_wait_all(
+            resv, true, msecs_to_jiffies(SLASH_QDMA_RESV_WAIT_MSEC));
+        rv = slash_qdma_resv_wait_result(
+            wait, READ_ONCE(buf->qdma_dev->hw_shutdown));
+        if (rv < 0)
+            return rv;
+        rv = dma_resv_lock_interruptible(resv, NULL);
+        if (rv)
+            return rv;
+    }
+    if (!xr->import_sgt->nents) {
+        rv = -EIO;
+        goto err_unmap;
+    }
+    xr->xfer_sgl = kvcalloc(xr->import_sgt->nents,
+                             sizeof(*xr->xfer_sgl), GFP_KERNEL);
+    if (!xr->xfer_sgl) {
+        rv = -ENOMEM;
+        goto err_unmap;
+    }
+
+    for_each_sgtable_dma_sg(xr->import_sgt, sg, i) {
+        u64 len = sg_dma_len(sg);
+        u64 take;
+
+        if (skip >= len) {
+            skip -= len;
+            continue;
+        }
+        take = min_t(u64, remaining, len - skip);
+        xr->xfer_sgl[n].dma_addr = sg_dma_address(sg) + skip;
+        xr->xfer_sgl[n].len = (unsigned int)take;
+        xr->xfer_sgl[n].pg = NULL;
+        xr->xfer_sgl[n].offset = 0;
+        if (n)
+            xr->xfer_sgl[n - 1].next = &xr->xfer_sgl[n];
+        n++;
+        remaining -= take;
+        skip = 0;
+        if (!remaining)
+            break;
+    }
+    if (remaining) {
+        rv = -EIO;
+        goto err_free;
+    }
+    xr->qreq.sgl = xr->xfer_sgl;
+    xr->qreq.sgcnt = n;
+    dma_resv_unlock(resv);
+    return 0;
+
+err_free:
+    kvfree(xr->xfer_sgl);
+    xr->xfer_sgl = NULL;
+err_unmap:
+    dma_buf_unmap_attachment(buf->attach, xr->import_sgt, xr->import_dir);
+    xr->import_sgt = NULL;
+err_unlock:
+    dma_resv_unlock(resv);
+    return rv;
+}
+
+/*
+ * An imported range is all or nothing instead, because a partial write into an
+ * exporter's buffer leaves the untouched remainder holding whatever the
+ * exporter had there.  So a short completion becomes -EIO rather than a short
+ * count.  A -EINVAL that moved the full count is still reported, since only
+ * the short case is known to be benign.
+ */
+static int slash_qdma_imported_result(bool callback_result, int err,
+                                      unsigned int bytes_done,
+                                      unsigned int count)
+{
+    if (err && (!callback_result || err != -EINVAL))
+        return err;
+    if (bytes_done != count)
+        return -EIO;
+    return err;
+}
+
+static void slash_qdma_imported_xfer_cleanup(struct slash_qdma_xfer_req *xr)
+{
+    struct slash_qdma_buf *buf = xr->buf;
+    struct dma_resv *resv = buf->dmabuf->resv;
+
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    kvfree(xr->xfer_sgl);
+    xr->xfer_sgl = NULL;
+    if (xr->import_sgt) {
+        dma_resv_lock(resv, NULL);
+        dma_buf_unmap_attachment(buf->attach, xr->import_sgt, xr->import_dir);
+        dma_resv_unlock(resv);
+        xr->import_sgt = NULL;
+    }
 }
 
 static int slash_qdma_imported_mmap(struct slash_qdma_buf *buf,
@@ -3514,6 +3712,8 @@ static void slash_qdma_imported_release(struct slash_qdma_buf *buf)
 
 static const struct slash_qdma_buf_ops slash_qdma_imported_buf_ops = {
     .xfer_check = slash_qdma_imported_xfer_check,
+    .xfer_prep = slash_qdma_imported_xfer_prep,
+    .xfer_cleanup = slash_qdma_imported_xfer_cleanup,
     .mmap = slash_qdma_imported_mmap,
     .detach = slash_qdma_imported_detach,
     .release = slash_qdma_imported_release,
@@ -3923,11 +4123,18 @@ static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
     xr->entry = NULL;
 }
 
-/* Normalise the libqdma result into what userspace is told. */
+/*
+ * Normalise the libqdma result. This is the one place the two backings differ
+ * after a transfer rather than before it, which is not worth a vtable slot.
+ */
 static void slash_qdma_xfer_apply_result(struct slash_qdma_xfer_req *xr)
 {
-    xr->err = slash_qdma_owned_result(xr->callback_result, xr->err,
-                                     xr->bytes_done, xr->qreq.count);
+    if (xr->buf->dmabuf)
+        xr->err = slash_qdma_imported_result(xr->callback_result, xr->err,
+                                            xr->bytes_done, xr->qreq.count);
+    else
+        xr->err = slash_qdma_owned_result(xr->callback_result, xr->err,
+                                         xr->bytes_done, xr->qreq.count);
 }
 
 static void slash_qdma_sync_xfer_notify(struct slash_qdma_xfer_req *xr)
@@ -4037,8 +4244,9 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
      * cannot be abandoned on a signal without freeing memory that callback
      * will still touch.  They are untimed for the same reason: the watchdog
      * armed above makes the completion arrive, it does not let this task stop
-     * waiting for one.  The waits hold no lock of ours, so a stalled completion
-     * is confined to this task until then.
+     * waiting for one.  The waits hold no lock of ours and, for an imported
+     * buffer, none of the exporter's either, so a stalled completion is
+     * confined to this task until then.
      */
     for (i = 0; i < count; i++)
         wait_for_completion(&xrs[i].done);

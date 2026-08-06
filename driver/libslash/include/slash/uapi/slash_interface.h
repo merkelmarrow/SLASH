@@ -358,19 +358,18 @@ struct slash_qdma_buf_import {
 /**
  * @brief One per-queue-pair sub-transfer within a transfer batch.
  *
- * Moves \@length bytes between the kernel buffer named by \@buf_fd at
+ * Moves \@length bytes between the registered buffer named by \@buf_fd at
  * \@buf_offset and the device endpoint address \@dev_addr, on the queue pair
  * selected by \@qpair_index (an index into the fd's bound qpairs).
- * \@buf_offset must be aligned to the buffer's 4 KiB page granule.  \@length
- * is an exact, non-zero byte count that may end within the final page, and
- * \@buf_offset + \@length must not exceed the buffer length.  \@direction must
- * be one of enum slash_qdma_transfer_dir and must be enabled on the selected
- * queue pair.
+ * Owned-page buffers require page-aligned \@buf_offset. Imported dma-buf
+ * ranges accept arbitrary byte offsets. \@length is exact and non-zero, and
+ * \@buf_offset + \@length must not exceed the registered range. \@direction
+ * must be enabled on the selected queue pair.
  */
 struct slash_qdma_subxfer {
     __u32 qpair_index; /**< [in] Index into the fd's bound qpairs. */
     __u32 direction;   /**< [in] enum slash_qdma_transfer_dir (H2C or C2H). */
-    __s32 buf_fd;      /**< [in] Kernel buffer fd from SLASH_QDMA_IOCTL_BUF_CREATE. */
+    __s32 buf_fd;      /**< [in] Registered buffer fd from BUF_CREATE or BUF_IMPORT. */
     __u32 pad0;        /**< Padding for natural alignment. */
     __u64 buf_offset;  /**< [in] Byte offset within the buffer. */
     __u64 dev_addr;    /**< [in] Device-side (endpoint) address. */
