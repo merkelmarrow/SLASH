@@ -169,11 +169,9 @@ static inline const void *slash_qdma_uring_cmd_payload(struct io_uring_cmd *cmd)
 #define SLASH_QDMA_HP_POLL_US    1000   /* busy-wait budget in microseconds */
 
 /*
- * The qpair fd data path operates on spans of 4 KiB base pages.  Each
- * scatter-gather entry is exactly one base page, so a whole transfer is
- * submitted to libqdma as a single multi-descriptor request and libqdma
- * refills the descriptor ring as needed -- the transfer size is not bounded
- * by the ring depth.
+ * The qpair fd submits each backing-provided scatter-gather range as one
+ * request. libqdma refills the descriptor ring as needed, so ring depth does
+ * not bound the transfer size.
  */
 
 /**
@@ -767,14 +765,46 @@ struct slash_qdma_qpair_file_ctx {
     u32 n_qpairs;
 };
 
+struct slash_qdma_buf;
+struct slash_qdma_xfer_req;
+
+enum slash_qdma_xfer_mode {
+    SLASH_QDMA_XFER_MODE_IOCTL,
+    SLASH_QDMA_XFER_MODE_URING,
+};
+
+/*
+ * Every hook is entered with no lock held, and returns having released
+ * whatever its backing took.  The device lock in particular is never held
+ * across a hook, because detaching an imported buffer takes the exporter's
+ * reservation and those two must not nest.
+ *
+ * check changes no state.  Each successful prep receives one cleanup,
+ * including pre-submit aborts.  detach is idempotent, and release runs once
+ * after it while the common buffer and device are still valid.
+ */
+struct slash_qdma_buf_ops {
+    int (*xfer_check)(struct slash_qdma_buf *buf,
+                      const struct slash_qdma_subxfer *desc,
+                      enum slash_qdma_xfer_mode mode, u32 count);
+    int (*xfer_prep)(struct slash_qdma_buf *buf,
+                     const struct slash_qdma_subxfer *desc,
+                     struct slash_qdma_xfer_req *xr);
+    void (*xfer_cleanup)(struct slash_qdma_xfer_req *xr);
+    int (*mmap)(struct slash_qdma_buf *buf, struct vm_area_struct *vma);
+    void (*detach)(struct slash_qdma_buf *buf);
+    void (*release)(struct slash_qdma_buf *buf);
+};
+
 /**
- * struct slash_qdma_buf - A kernel-owned, mmap-able DMA buffer.
+ * struct slash_qdma_buf - A registered DMA buffer.
  * @ref:        Reference count.  The buffer fd holds one ref, each live VMA
  *              (mmap) holds one ref, and each in-flight transfer holds a
  *              temporary ref so a close cannot tear the buffer down under
  *              active DMA or while userspace still has it mapped.
  * @qdma_dev:   Device whose DMA mappings back this buffer (holds a device
  *              reference for the lifetime of the buffer object).
+ * @ops:        Backing-specific transfer, mmap, and lifetime operations.
  * @length:     Buffer length in bytes (a multiple of @granule).
  * @granule:    Bytes per SGL entry / page (PAGE_SIZE).  Uniform across all
  *              entries, so transfer slices are computed by simple division.
@@ -792,13 +822,12 @@ struct slash_qdma_qpair_file_ctx {
  *               buffer twice with overlapping ranges.
  * @device_node: Link in the owning device's live-buffer list.
  *
- * All expensive setup (page allocation, SGL construction, DMA mapping) happens
- * once at creation; the transfer fast path only slices @sgl, syncs the touched
- * pages, and submits.
+ * Backing operations define transfer preparation, mmap, detach, and release.
  */
 struct slash_qdma_buf {
     struct kref ref;
     struct slash_qdma_dev *qdma_dev;
+    const struct slash_qdma_buf_ops *ops;
     u64 length;
     u32 granule;
     unsigned int pages_nr;
@@ -853,6 +882,7 @@ static void slash_qdma_buf_dma_unmap(struct slash_qdma_buf *buf);
 static void slash_qdma_buf_release(struct kref *ref);
 static inline void slash_qdma_buf_get(struct slash_qdma_buf *buf);
 static void slash_qdma_buf_put(struct slash_qdma_buf *buf);
+static const struct slash_qdma_buf_ops slash_qdma_owned_buf_ops;
 static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg);
 
 static int slash_qdma_qpair_release(struct inode *inode, struct file *file);
@@ -1470,7 +1500,7 @@ err_free:
  *   2. Deregister the character device (prevents new opens).
  *   3. Iterate all queue pairs: stop, remove each HW queue, erase from
  *      xarray, and drop the xarray's ref.
- *   4. Destroy the xarray and unmap live registered buffers.
+ *   4. Destroy the xarray and detach live registered buffers.
  *   5. Close the libqdma device handle.
  *
  * Note: the device structure itself is freed later by the kref callback
@@ -1554,9 +1584,10 @@ static void slash_qdma_destroy_qdma_device(struct slash_qdma_dev *device)
     }
 
     /*
-     * Releasing a buffer takes the device lock, so it cannot be dropped from
-     * under one.  Claim one buffer at a time instead, with a reference so that
-     * a close racing with us cannot free it, and unmap outside the lock.
+     * Detaching an imported buffer takes the exporter's reservation, so the
+     * device lock must be dropped for it.  Claim one buffer at a time under
+     * the lock, with a reference so that a close racing with us cannot free
+     * it, and detach outside.
      */
     for (;;) {
         struct slash_qdma_buf *buf;
@@ -1571,7 +1602,7 @@ static void slash_qdma_destroy_qdma_device(struct slash_qdma_dev *device)
         mutex_unlock(&device->lock);
         if (!buf)
             break;
-        slash_qdma_buf_dma_unmap(buf);
+        buf->ops->detach(buf);
         slash_qdma_buf_put(buf);
     }
 
@@ -2808,12 +2839,31 @@ static void slash_qdma_buf_sync_sgl_for_cpu(struct slash_qdma_buf *buf,
 }
 
 /**
+ * slash_qdma_owned_detach() - Remove an owned buffer's DMA mapping.
+ * @buf: Buffer already off the device's buffer list.
+ *
+ * Reads @dma_owners without the device lock, which the caller has dropped.
+ * Safe because a detach only happens once the buffer is unreachable: either
+ * its last reference has gone, or the device has drained every transfer.
+ */
+static void slash_qdma_owned_detach(struct slash_qdma_buf *buf)
+{
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    slash_qdma_buf_dma_unmap(buf);
+}
+
+static void slash_qdma_owned_release(struct slash_qdma_buf *buf)
+{
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    slash_qdma_buf_free_pages(buf);
+}
+
+/**
  * slash_qdma_buf_release() - kref release callback for a buffer.
  * @ref: kref embedded in the slash_qdma_buf being freed.
  *
- * Runs when the last reference drops (fd ref, every live VMA ref, and any
- * in-flight transfer ref).  Tears down the DMA mapping, frees the pages and
- * SGL, drops the device reference, and frees the struct.
+ * Detaches and releases the backing, drops the device reference, and frees
+ * the common buffer object.
  */
 static void slash_qdma_buf_release(struct kref *ref)
 {
@@ -2826,9 +2876,9 @@ static void slash_qdma_buf_release(struct kref *ref)
         if (!list_empty(&buf->device_node))
             list_del_init(&buf->device_node);
         mutex_unlock(&qdma_dev->lock);
-        slash_qdma_buf_dma_unmap(buf);
+        buf->ops->detach(buf);
     }
-    slash_qdma_buf_free_pages(buf);
+    buf->ops->release(buf);
     if (qdma_dev)
         kref_put(&qdma_dev->ref, slash_qdma_dev_release);
     kfree(buf);
@@ -2852,8 +2902,8 @@ static void slash_qdma_buf_put(struct slash_qdma_buf *buf)
  * slash_qdma_buf_vm_open() - VMA open callback (fork / VMA split).
  * @vma: The VMA gaining an independent reference.
  *
- * Each live VMA holds one buffer reference so the pages (and DMA mapping)
- * outlive the buffer fd if userspace keeps the mapping after close().
+ * Each live VMA holds one buffer reference so the backing outlives the buffer
+ * fd if userspace keeps the mapping after close().
  */
 static void slash_qdma_buf_vm_open(struct vm_area_struct *vma)
 {
@@ -2881,14 +2931,24 @@ static const struct vm_operations_struct slash_qdma_buf_vm_ops = {
 };
 
 /**
- * slash_qdma_buf_mmap() - mmap a kernel buffer's pages into userspace.
+ * slash_qdma_owned_mmap() - Map owned base pages into userspace.
+ * @buf: Owned buffer.
+ * @vma: Target VMA.
+ */
+static int slash_qdma_owned_mmap(struct slash_qdma_buf *buf,
+                                 struct vm_area_struct *vma)
+{
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    return vm_map_pages_zero(vma, buf->pages, buf->pages_nr);
+}
+
+/**
+ * slash_qdma_buf_mmap() - Map a registered buffer into userspace.
  * @file: The buffer fd.
  * @vma:  The mapping request.
  *
- * Maps the whole buffer (offset 0, full length) into the calling process.
- * The pages are ordinary kernel pages, so vm_map_pages_zero() inserts them
- * directly; each VMA takes a buffer reference (initial one here, duplicated by
- * the .open callback) so the pages stay valid for the life of the mapping.
+ * Delegates a full offset-zero mapping to the backing. The common layer owns
+ * the VMA callbacks and buffer reference.
  *
  * Return: 0 on success, negative errno on failure.
  */
@@ -2925,7 +2985,7 @@ static int slash_qdma_buf_mmap(struct file *file, struct vm_area_struct *vma)
     if (rv)
         return rv;
 
-    rv = vm_map_pages_zero(vma, buf->pages, buf->pages_nr);
+    rv = buf->ops->mmap(buf, vma);
     if (rv)
         return rv;
 
@@ -2963,7 +3023,7 @@ static int slash_qdma_buf_fop_release(struct inode *inode, struct file *file)
 /**
  * slash_qdma_buf_fops - File operations for buffer fds.
  *
- * mmap     maps the buffer's pages for CPU access.
+ * mmap     delegates CPU mapping to the backing.
  * release  drops the fd's reference on the buffer.
  */
 static const struct file_operations slash_qdma_buf_fops = {
@@ -3040,6 +3100,7 @@ static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
     /* The buffer holds a device reference for its whole lifetime. */
     kref_get(&qdma_dev->ref);
     buf->qdma_dev = qdma_dev;
+    buf->ops = &slash_qdma_owned_buf_ops;
     buf->length = req.length;
     INIT_LIST_HEAD(&buf->device_node);
 
@@ -3151,6 +3212,73 @@ struct slash_qdma_xfer_req {
     void *notify_ctx;
 };
 
+/* Owned buffers accept every mode and batch size, so only the range matters. */
+static int slash_qdma_owned_xfer_check(struct slash_qdma_buf *buf,
+                                       const struct slash_qdma_subxfer *desc,
+                                       enum slash_qdma_xfer_mode mode,
+                                       u32 count)
+{
+    u64 start_entry, n_entries;
+
+    lockdep_assert_not_held(&buf->qdma_dev->lock);
+    if (!buf->granule || desc->buf_offset % buf->granule ||
+        desc->buf_offset > buf->length ||
+        desc->length > buf->length - desc->buf_offset)
+        return -EINVAL;
+    start_entry = desc->buf_offset / buf->granule;
+    n_entries = DIV_ROUND_UP_ULL(desc->length, buf->granule);
+    return start_entry + n_entries > buf->pages_nr ? -EINVAL : 0;
+}
+
+static int slash_qdma_owned_xfer_prep(
+    struct slash_qdma_buf *buf, const struct slash_qdma_subxfer *desc,
+    struct slash_qdma_xfer_req *xr)
+{
+    struct qdma_sw_sg *sgl;
+    u64 start_entry = desc->buf_offset / buf->granule;
+    u64 n_entries = DIV_ROUND_UP_ULL(desc->length, buf->granule);
+    u64 i;
+    int rv = 0;
+
+    /* The device lock protects dma_mapped, sgl and dma_owners. */
+    mutex_lock(&buf->qdma_dev->lock);
+    if (!buf->dma_mapped) {
+        rv = -ENODEV;
+        goto out_unlock;
+    }
+    if (!(desc->length % buf->granule)) {
+        sgl = &buf->sgl[start_entry];
+    } else {
+        xr->xfer_sgl = kvmalloc_array(n_entries, sizeof(*xr->xfer_sgl),
+                                      GFP_KERNEL);
+        if (!xr->xfer_sgl) {
+            rv = -ENOMEM;
+            goto out_unlock;
+        }
+        for (i = 0; i < n_entries; i++) {
+            xr->xfer_sgl[i] = buf->sgl[start_entry + i];
+            xr->xfer_sgl[i].next =
+                i + 1 < n_entries ? &xr->xfer_sgl[i + 1] : NULL;
+        }
+        xr->xfer_sgl[n_entries - 1].len = desc->length % buf->granule;
+        sgl = xr->xfer_sgl;
+    }
+    xr->qreq.sgl = sgl;
+    xr->qreq.sgcnt = (unsigned int)n_entries;
+    xr->start_entry = start_entry;
+    xr->n_entries = n_entries;
+    for (i = 0; i < n_entries; i++) {
+        u64 index = start_entry + i;
+
+        if (buf->dma_owners[index]++ == 0)
+            slash_qdma_buf_sync_sgl_for_device(buf, &buf->sgl[index], 1);
+    }
+
+out_unlock:
+    mutex_unlock(&buf->qdma_dev->lock);
+    return rv;
+}
+
 /*
  * libqdma reports a short completion through its callback as -EINVAL with a
  * non-zero byte count.  An owned buffer reports that as a success, so that
@@ -3164,6 +3292,34 @@ static int slash_qdma_owned_result(bool callback_result, int err,
         return 0;
     return err;
 }
+
+static void slash_qdma_owned_xfer_cleanup(struct slash_qdma_xfer_req *xr)
+{
+    struct slash_qdma_buf *buf = xr->buf;
+    u64 i;
+
+    mutex_lock(&buf->qdma_dev->lock);
+    for (i = 0; i < xr->n_entries; i++) {
+        u64 index = xr->start_entry + i;
+
+        if (WARN_ON_ONCE(!buf->dma_owners[index]))
+            continue;
+        if (--buf->dma_owners[index] == 0 && buf->dma_mapped)
+            slash_qdma_buf_sync_sgl_for_cpu(buf, &buf->sgl[index], 1);
+    }
+    mutex_unlock(&buf->qdma_dev->lock);
+    kvfree(xr->xfer_sgl);
+    xr->xfer_sgl = NULL;
+}
+
+static const struct slash_qdma_buf_ops slash_qdma_owned_buf_ops = {
+    .xfer_check = slash_qdma_owned_xfer_check,
+    .xfer_prep = slash_qdma_owned_xfer_prep,
+    .xfer_cleanup = slash_qdma_owned_xfer_cleanup,
+    .mmap = slash_qdma_owned_mmap,
+    .detach = slash_qdma_owned_detach,
+    .release = slash_qdma_owned_release,
+};
 
 /**
  * slash_qdma_xfer_publish() - Publish one terminal sub-transfer result.
@@ -3234,16 +3390,12 @@ static void slash_qdma_xfer_submit(struct slash_qdma_dev *qdma_dev,
  * @qid:      ID of that queue pair, recorded in @xr for log messages.
  * @desc:     User-supplied sub-transfer descriptor.
  * @xr:       [out] Receives a built (but not yet submitted) request, and a
- *            reference on the kernel buffer it targets.
+ *            reference on the registered buffer it targets.
+ * @mode:     Public submission mode.
+ * @count:    Number of sub-transfers in the public request.
  *
- * Shared submit core used by both the synchronous transfer ioctl and the
- * optional io_uring uring_cmd path.  Resolves the buffer fd named by the
- * descriptor and refs the buffer, validates the slice against the buffer's
- * page granule and length, resolves the queue handle for the requested
- * direction, builds the per-transfer SGL slice, syncs the bytes touched by
- * that slice for the device, and fills @xr->qreq (dma_mapped = 1,
- * fp_done = NULL).
- * No pages are allocated or DMA-mapped here; that was amortised at creation.
+ * Resolves and refs the registered buffer, delegates validation and request
+ * preparation to its backing, then fills the common QDMA request fields.
  *
  * On success the caller owns the buffer ref in @xr->buf and must release it
  * with slash_qdma_buf_put() once the request is no longer in flight.
@@ -3254,16 +3406,15 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
                                 struct slash_qdma_qpair_entry *entry,
                                 u32 qid,
                                 const struct slash_qdma_subxfer *desc,
-                                struct slash_qdma_xfer_req *xr)
+                                struct slash_qdma_xfer_req *xr,
+                                enum slash_qdma_xfer_mode mode, u32 count)
 {
     struct slash_qdma_buf *buf;
-    struct qdma_sw_sg *sgl;
     struct file *file;
     bool write;
     u32 dir_bit;
     enum queue_type_t qtype;
-    u64 start_entry, n_entries, i;
-    int rv = 0;
+    int rv;
 
     switch (desc->direction) {
     case SLASH_QDMA_XFER_H2C:
@@ -3301,29 +3452,12 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     slash_qdma_buf_get(buf);
     fput(file);
 
-    /* The buffer offset must be page-aligned because SGL entries are page
-     * based.  The requested byte count may end within the final page; libqdma
-     * uses qreq.count for the exact byte count while sgcnt covers the touched
-     * pages. */
-    if (buf->granule == 0 ||
-        (desc->buf_offset % buf->granule) != 0) {
+    rv = buf->ops->xfer_check(buf, desc, mode, count);
+    if (rv) {
         slash_qdma_buf_put(buf);
-        return -EINVAL;
-    }
-    if (desc->buf_offset > buf->length ||
-        desc->length > buf->length - desc->buf_offset) {
-        slash_qdma_buf_put(buf);
-        return -EINVAL;
+        return rv;
     }
 
-    start_entry = desc->buf_offset / buf->granule;
-    n_entries = (desc->length + buf->granule - 1) / buf->granule;
-    if (start_entry + n_entries > buf->pages_nr) {
-        slash_qdma_buf_put(buf);
-        return -EINVAL;
-    }
-
-    /* Check device liveness and resolve the queue handle for the direction. */
     memset(&xr->qreq, 0, sizeof(xr->qreq));
     mutex_lock(&qdma_dev->lock);
     if (qdma_dev->hw_shutdown || !qdma_dev->have_qdma_handle) {
@@ -3351,53 +3485,7 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     atomic_inc(&qdma_dev->active_xfers);
     mutex_unlock(&qdma_dev->lock);
 
-    /* The device lock protects dma_mapped, sgl and dma_owners. */
-    mutex_lock(&qdma_dev->lock);
-    if (!buf->dma_mapped) {
-        rv = -ENODEV;
-        goto out_unlock;
-    }
-    /*
-     * Full-page transfers can point directly into the cached buffer SGL.
-     * Exact-length transfers with a partial final page need a per-transfer
-     * copy so libqdma sees the shortened tail descriptor without mutating the
-     * reusable buffer SGL.
-     */
-    if ((desc->length % buf->granule) == 0) {
-        sgl = &buf->sgl[start_entry];
-    } else {
-        xr->xfer_sgl = kvmalloc_array(n_entries, sizeof(*xr->xfer_sgl),
-                                      GFP_KERNEL);
-        if (!xr->xfer_sgl) {
-            rv = -ENOMEM;
-            goto out_unlock;
-        }
-
-        for (i = 0; i < n_entries; i++) {
-            xr->xfer_sgl[i] = buf->sgl[start_entry + i];
-            xr->xfer_sgl[i].next =
-                (i + 1 < n_entries) ? &xr->xfer_sgl[i + 1] : NULL;
-        }
-        xr->xfer_sgl[n_entries - 1].len = desc->length % buf->granule;
-        sgl = xr->xfer_sgl;
-    }
-    /*
-     * dma_mapped = 1 tells libqdma the SGL is already DMA-mapped (dma_addr
-     * filled at buffer creation), so it skips the per-request map/unmap.
-     */
-    xr->qreq.sgl = sgl;
-    xr->qreq.sgcnt = (unsigned int)n_entries;
-    xr->start_entry = start_entry;
-    xr->n_entries = n_entries;
-    for (i = 0; i < n_entries; i++) {
-        u64 index = start_entry + i;
-
-        if (buf->dma_owners[index]++ == 0)
-            slash_qdma_buf_sync_sgl_for_device(buf, &buf->sgl[index], 1);
-    }
-
-out_unlock:
-    mutex_unlock(&qdma_dev->lock);
+    rv = buf->ops->xfer_prep(buf, desc, xr);
     if (rv) {
         if (atomic_dec_and_test(&qdma_dev->active_xfers))
             wake_up_all(&qdma_dev->xfer_wq);
@@ -3605,20 +3693,16 @@ static void slash_qdma_xfer_stall_arm(struct slash_qdma_xfer_stall *stall,
  * slash_qdma_xfer_cleanup() - Drop resources held by a prepared sub-transfer.
  * @xr: Prepared transfer request.
  *
- * Gives up this transfer's share of every page it owned, syncs back the pages
- * no other transfer is still using, and releases the clipped SGL and the
- * buffer and queue pair references taken in prep.  It is safe for
- * prepared-but-unsubmitted error paths.
+ * Delegates backing cleanup, then drops the buffer reference taken in prep.
+ * This also handles prepared requests rejected before submission.
  */
 static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
 {
-    struct slash_qdma_buf *buf = xr->buf;
     struct slash_qdma_dev *qdma_dev;
-    u64 i;
 
-    if (!buf)
+    if (!xr->buf)
         return;
-    qdma_dev = buf->qdma_dev;
+    qdma_dev = xr->buf->qdma_dev;
 
     /*
      * A claimed transfer has always published its terminal result by now,
@@ -3628,19 +3712,8 @@ static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
      */
     WARN_ON_ONCE(xr->claimed && atomic_read(&xr->terminal) == 0);
 
-    mutex_lock(&buf->qdma_dev->lock);
-    for (i = 0; i < xr->n_entries; i++) {
-        u64 index = xr->start_entry + i;
-
-        if (WARN_ON_ONCE(!buf->dma_owners[index]))
-            continue;
-        if (--buf->dma_owners[index] == 0 && buf->dma_mapped)
-            slash_qdma_buf_sync_sgl_for_cpu(buf, &buf->sgl[index], 1);
-    }
-    mutex_unlock(&buf->qdma_dev->lock);
-    kvfree(xr->xfer_sgl);
-    xr->xfer_sgl = NULL;
-    slash_qdma_buf_put(buf);
+    xr->buf->ops->xfer_cleanup(xr);
+    slash_qdma_buf_put(xr->buf);
     xr->buf = NULL;
     if (xr->claimed) {
         slash_qdma_qpair_put(xr->entry);
@@ -3725,7 +3798,8 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
             rv = slash_qdma_xfer_prep(qdma_dev,
                                       ctx->entries[d->qpair_index],
                                       ctx->qids[d->qpair_index], d,
-                                      &xrs[i]);
+                                      &xrs[i],
+                                      SLASH_QDMA_XFER_MODE_IOCTL, count);
         if (rv) {
             while (i-- > 0)
                 slash_qdma_xfer_cleanup(&xrs[i]);
@@ -3940,7 +4014,8 @@ static int slash_qdma_qpair_uring_cmd(struct io_uring_cmd *cmd,
             rv = slash_qdma_xfer_prep(qdma_dev,
                                       ctx->entries[d->qpair_index],
                                       ctx->qids[d->qpair_index], d,
-                                      &uc->xrs[i]);
+                                      &uc->xrs[i],
+                                      SLASH_QDMA_XFER_MODE_URING, count);
         if (rv) {
             while (i-- > 0)
                 slash_qdma_xfer_cleanup(&uc->xrs[i]);
