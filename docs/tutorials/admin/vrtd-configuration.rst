@@ -66,6 +66,8 @@ Grants all permissions on all devices:
    bar-access = full
    qdma = yes
    buffer = yes
+   dmabuf = yes
+   raw-mem-access = yes
    design-write = yes
    clock = yes
    pcie-hotplug = yes
@@ -98,6 +100,11 @@ Permission Keys
      - Allow QDMA (DMA transfer) operations.
    * - ``buffer``
      - Allow device buffer allocation.
+   * - ``dmabuf``
+     - Allow importing external dma-buf objects through vrtd. Brokered
+       transfers also require ``raw-mem-access``.
+   * - ``raw-mem-access``
+     - Allow caller-specified device addresses that bypass the allocator.
    * - ``design-write``
      - Allow programming (loading a vrtbin onto a device).
    * - ``clock``

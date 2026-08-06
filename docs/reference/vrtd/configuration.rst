@@ -49,6 +49,8 @@ The default configuration defines two roles:
    bar-access = full
    qdma = yes
    buffer = yes
+   dmabuf = yes
+  raw-mem-access = yes
    design-write = yes
    clock = yes
    pcie-hotplug = yes
@@ -79,6 +81,11 @@ The following permission keys are available in per-device sub-sections:
      - Allow QDMA (DMA transfer) operations.
    * - ``buffer``
      - Allow device buffer allocation.
+   * - ``dmabuf``
+     - Allow importing external dma-buf objects through vrtd. Brokered
+       transfers also require ``raw-mem-access``.
+   * - ``raw-mem-access``
+     - Allow caller-specified device addresses that bypass the allocator.
    * - ``design-write``
      - Allow programming (loading vrtbin onto device).
    * - ``clock``
@@ -107,6 +114,28 @@ Default mappings:
 
 This gives ``root`` and members of the ``vrtadmin`` group full access, while
 all other users get read-only device enumeration.
+
+Dma-buf Quotas
+==============
+
+Two top-level settings bound external dma-buf registrations per authenticated
+session. Limits are charged against the exported object size, not only the
+registered sub-range. Transfer resources are allocated separately when a
+registered range is used.
+
+An object reservation is charged while registration validation is pending.
+Object and byte charges remain associated with the session while an import or
+descriptor close is draining after unregister, disconnect, reset, or device
+removal. This conservative accounting prevents a session from replacing
+revoked objects faster than the kernel can release them.
+
+Both settings require an unsigned decimal integer greater than zero. The
+registration limit cannot exceed 256.
+
+.. code-block:: ini
+
+   dmabuf-max-registrations-per-session = 64
+   dmabuf-max-bytes-per-session = 1073741824
 
 Custom Roles
 ============
