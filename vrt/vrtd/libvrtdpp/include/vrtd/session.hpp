@@ -27,6 +27,7 @@
 #include <vrtd/bar.hpp>
 #include <vrtd/bar_file.hpp>
 #include <vrtd/buffer.hpp>
+#include <vrtd/dmabuf.hpp>
 #include <vrtd/qdma_qpair.hpp>
 
 #include <functional>
@@ -216,6 +217,34 @@ public:
      * @throws vrtd::Error on error.
      */
     struct slash_qdma_info getQdmaInfo(const Device& device) const;
+
+    /**
+     * @brief Register a range of a dma-buf with a device.
+     *
+     * The descriptor is passed to the daemon out of band. The caller keeps
+     * ownership of @p dmabufFd on every outcome, and closing it afterwards
+     * does not revoke the registration.
+     *
+     * Requires the @c dmabuf and @c raw-mem-access permissions on @p device.
+     *
+     * @param device   Device to register the range with.
+     * @param dmabufFd Descriptor of the dma-buf to register.
+     * @param offset   Byte offset of the range within the dma-buf.
+     * @param length   Non-zero length of the range in bytes.
+     * @return An owning @c DmabufRegistration.
+     * @throws vrtd::Error on error.
+     *
+     * @par Notes
+     * The returned handle survives a move of this session. If this session is
+     * closed or destroyed, the daemon revokes the registration and releasing
+     * the handle becomes a no-op.
+     */
+    DmabufRegistration registerDmabuf(
+        const Device& device,
+        int dmabufFd,
+        uint64_t offset,
+        uint64_t length
+    ) const;
 
     /**
      * @brief Explicitly close the session.

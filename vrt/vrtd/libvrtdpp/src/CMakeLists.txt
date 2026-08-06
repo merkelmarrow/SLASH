@@ -24,6 +24,7 @@ add_library(
     ${CMAKE_CURRENT_SOURCE_DIR}/buffer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bar_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bar.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dmabuf.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/qdma_qpair.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/error.cpp

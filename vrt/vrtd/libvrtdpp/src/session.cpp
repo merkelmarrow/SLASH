@@ -304,6 +304,24 @@ slash_qdma_info Session::getQdmaInfo(const Device& device) const {
     return info;
 }
 
+DmabufRegistration Session::registerDmabuf(
+    const Device& device,
+    int dmabufFd,
+    uint64_t offset,
+    uint64_t length
+) const {
+    detail::ConnectionGuard guard(conn);
+
+    vrtd_dmabuf_registration registration = {};
+    auto ret = vrtd_dmabuf_register(guard.fd(), device.getNum(), dmabufFd,
+                                    offset, length, &registration);
+    if (ret != VRTD_RET_OK) {
+        throw Error(ret);
+    }
+
+    return DmabufRegistration(conn, device.getNum(), registration);
+}
+
 QdmaQpair Session::createQdmaQpair(
     const Device& device,
     const slash_qdma_qpair_add& cfg

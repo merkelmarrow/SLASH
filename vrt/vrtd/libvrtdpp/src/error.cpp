@@ -69,6 +69,15 @@ const char *Error::what() const noexcept {
     case VRTD_RET_SHELL_LOCKED:
         return "Device is JTAG-booted; refusing automatic shell reset";
 
+    case VRTD_RET_UNSUPPORTED:
+        return "Unsupported operation";
+
+    case VRTD_RET_STALE_REGISTRATION_TOKEN:
+        return "Stale dma-buf registration token";
+
+    case VRTD_RET_QUOTA_EXCEEDED:
+        return "Dma-buf registration quota exceeded";
+
     case VRTD_RET_RESPONSE_MISMATCH:
         return "Daemon reply did not answer this request. Connection shut down";
 
