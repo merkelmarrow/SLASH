@@ -62,6 +62,7 @@
 
 #include "array.h"
 #include "config.h"
+#include "dmabuf_registry.h"
 #include "utils.h"
 
 #include <assert.h>
@@ -127,6 +128,26 @@ static struct role *role_find_or_create(struct config *config, const char *role_
 static int normalize_bdf(const char *input, char *out, size_t out_len);
 static struct device_policy *find_device_policy(const struct device_policy_ptr_array *policies, const char *bdf);
 static int find_or_create_device_policy(struct device_policy_ptr_array *policies, const char *bdf, struct device_policy **out);
+
+static int parse_uint64(const char *value, uint64_t *result)
+{
+    char *end;
+    const char *p;
+    unsigned long long parsed;
+
+    if (value == NULL || value[0] == '\0')
+        return -1;
+    for (p = value; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9')
+            return -1;
+    }
+    errno = 0;
+    parsed = strtoull(value, &end, 10);
+    if (errno != 0 || *end != '\0' || parsed == 0)
+        return -1;
+    *result = (uint64_t)parsed;
+    return 0;
+}
 
 /* ========================================================================
  * Cleanup helpers
@@ -406,6 +427,13 @@ int config_load(struct config **configp)
     _cleanup_(cleanup_configp)
     struct config *config = calloc(1, sizeof(**configp));
 
+    config->dmabuf_max_session_registrations =
+        VRTD_DMABUF_DEFAULT_SESSION_REGISTRATIONS;
+    config->dmabuf_max_session_bytes = VRTD_DMABUF_DEFAULT_SESSION_BYTES;
+    config->dmabuf_max_user_registrations =
+        VRTD_DMABUF_DEFAULT_USER_REGISTRATIONS;
+    config->dmabuf_max_user_bytes = VRTD_DMABUF_DEFAULT_USER_BYTES;
+
     config->default_user = calloc(1, sizeof(*config->default_user));
     PROPAGATE_ERROR_NULL_LOG(config->default_user, LOG_ERR, "Memory error assigning default user");
 
@@ -655,6 +683,40 @@ static int parse_config_callback(void *user, const char *section, const char *na
         }
     } else if (MATCH("", "enable-mock-device")) {
         state->config->mock_device = string_to_bool(value);
+    } else if (MATCH("", "dmabuf-max-registrations-per-session")) {
+        uint64_t parsed;
+
+        if (parse_uint64(value, &parsed) != 0 ||
+            parsed > VRTD_DMABUF_MAX_REGISTRATIONS) {
+            LOG(LOG_ERR,
+                "Invalid dmabuf-max-registrations-per-session: '%s'",
+                value);
+            return 0;
+        }
+        state->config->dmabuf_max_session_registrations = (uint32_t)parsed;
+    } else if (MATCH("", "dmabuf-max-bytes-per-session")) {
+        if (parse_uint64(value,
+                &state->config->dmabuf_max_session_bytes) != 0) {
+            LOG(LOG_ERR, "Invalid dmabuf-max-bytes-per-session: '%s'", value);
+            return 0;
+        }
+    } else if (MATCH("", "dmabuf-max-registrations-per-user")) {
+        uint64_t parsed;
+
+        if (parse_uint64(value, &parsed) != 0 ||
+            parsed > VRTD_DMABUF_MAX_REGISTRATIONS) {
+            LOG(LOG_ERR,
+                "Invalid dmabuf-max-registrations-per-user: '%s'",
+                value);
+            return 0;
+        }
+        state->config->dmabuf_max_user_registrations = (uint32_t)parsed;
+    } else if (MATCH("", "dmabuf-max-bytes-per-user")) {
+        if (parse_uint64(value,
+                &state->config->dmabuf_max_user_bytes) != 0) {
+            LOG(LOG_ERR, "Invalid dmabuf-max-bytes-per-user: '%s'", value);
+            return 0;
+        }
     } else if (MATCH_OBJECT("role", objname)) {
         /* Check if objname contains a device selector (e.g. "admin:0000:03:00").
          * Role names must not contain colons, so the first colon in objname

@@ -246,6 +246,14 @@ struct config {
 
     /** @brief If true, use mock devices instead of real hardware (for testing). */
     bool mock_device;
+    /** @brief Maximum registered dma-buf objects per authenticated session. */
+    uint32_t dmabuf_max_session_registrations;
+    /** @brief Maximum registered dma-buf bytes per authenticated session. */
+    uint64_t dmabuf_max_session_bytes;
+    /** @brief Maximum registered dma-buf objects per uid, across its sessions. */
+    uint32_t dmabuf_max_user_registrations;
+    /** @brief Maximum registered dma-buf bytes per uid, across its sessions. */
+    uint64_t dmabuf_max_user_bytes;
 };
 
 /**

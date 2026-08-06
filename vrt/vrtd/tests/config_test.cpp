@@ -21,9 +21,12 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 
 extern "C" {
 #include "config.h"
+#include "dmabuf_registry.h"
 }
 
 static struct device_policy *make_device_policy(const char *bdf, bool bar, bool qdma, bool buffer,
@@ -226,3 +229,97 @@ TEST(ConfigCleanupTest, CleanupRoleZeroed) {
     auto *r = static_cast<struct role *>(calloc(1, sizeof(struct role)));
     cleanup_role(r);
 }
+
+/* A per-user limit is also a limit on how many processes one user can run, so
+ * it is off until an operator asks for it. */
+TEST(ConfigLoadTest, UnsetDmabufUserLimitsRestrictNobody) {
+    char path[] = "/tmp/vrtd-config-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    const char configText[] =
+        "[role:importer:any]\n"
+        "dmabuf = yes\n";
+    ASSERT_EQ(write(fd, configText, sizeof(configText) - 1),
+              static_cast<ssize_t>(sizeof(configText) - 1));
+    close(fd);
+    ASSERT_EQ(setenv("VRTD_CONFIG", path, 1), 0);
+
+    config* loaded = nullptr;
+    ASSERT_EQ(config_load(&loaded), 0);
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->dmabuf_max_user_registrations,
+              VRTD_DMABUF_MAX_REGISTRATIONS);
+    EXPECT_EQ(loaded->dmabuf_max_user_bytes, UINT64_MAX);
+    cleanup_config(loaded);
+
+    unsetenv("VRTD_CONFIG");
+    unlink(path);
+}
+
+TEST(ConfigLoadTest, ParsesDmabufLimits) {
+    char path[] = "/tmp/vrtd-config-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    const char configText[] =
+        "dmabuf-max-registrations-per-session = 3\n"
+        "dmabuf-max-bytes-per-session = 8192\n"
+        "dmabuf-max-registrations-per-user = 9\n"
+        "dmabuf-max-bytes-per-user = 32768\n"
+        "[role:importer:any]\n"
+        "dmabuf = yes\n";
+    ASSERT_EQ(write(fd, configText, sizeof(configText) - 1),
+              static_cast<ssize_t>(sizeof(configText) - 1));
+    close(fd);
+    ASSERT_EQ(setenv("VRTD_CONFIG", path, 1), 0);
+
+    config* loaded = nullptr;
+    ASSERT_EQ(config_load(&loaded), 0);
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->dmabuf_max_session_registrations, 3u);
+    EXPECT_EQ(loaded->dmabuf_max_session_bytes, 8192u);
+    EXPECT_EQ(loaded->dmabuf_max_user_registrations, 9u);
+    EXPECT_EQ(loaded->dmabuf_max_user_bytes, 32768u);
+    ASSERT_EQ(loaded->roles.len, 1u);
+    ASSERT_EQ(loaded->roles.d[0]->device_policies.len, 1u);
+    EXPECT_TRUE(loaded->roles.d[0]->device_policies.d[0]->dmabuf);
+    cleanup_config(loaded);
+
+    unsetenv("VRTD_CONFIG");
+    unlink(path);
+}
+
+class InvalidDmabufLimitTest : public testing::TestWithParam<const char *> {};
+
+TEST_P(InvalidDmabufLimitTest, RejectsInvalidValue) {
+    char path[] = "/tmp/vrtd-config-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    const char *configText = GetParam();
+    ASSERT_EQ(write(fd, configText, strlen(configText)),
+              static_cast<ssize_t>(strlen(configText)));
+    close(fd);
+    ASSERT_EQ(setenv("VRTD_CONFIG", path, 1), 0);
+
+    config* loaded = nullptr;
+    EXPECT_EQ(config_load(&loaded), -1);
+    EXPECT_EQ(loaded, nullptr);
+
+    unsetenv("VRTD_CONFIG");
+    unlink(path);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidValues, InvalidDmabufLimitTest,
+    testing::Values(
+        "dmabuf-max-registrations-per-session = 0\n",
+        "dmabuf-max-registrations-per-session = 257\n",
+        "dmabuf-max-registrations-per-session = -1\n",
+        "dmabuf-max-registrations-per-session = +1\n",
+        "dmabuf-max-registrations-per-session = 1x\n",
+        "dmabuf-max-bytes-per-session = 0\n",
+        "dmabuf-max-bytes-per-session = 18446744073709551616\n",
+        "dmabuf-max-registrations-per-user = 0\n",
+        "dmabuf-max-registrations-per-user = 257\n",
+        "dmabuf-max-registrations-per-user = 1x\n",
+        "dmabuf-max-bytes-per-user = 0\n",
+        "dmabuf-max-bytes-per-user = 18446744073709551616\n"));
