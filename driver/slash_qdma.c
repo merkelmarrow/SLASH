@@ -61,6 +61,7 @@
 #include <linux/kernel.h>
 #include <linux/kref.h>
 #include <linux/ktime.h>
+#include <linux/list.h>
 #include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
@@ -274,12 +275,13 @@ struct slash_qdma_qpair_entry {
  *                      path and each anon_inode fd hold a ref; the device
  *                      structure is freed when the last ref drops.
  * @lock:               Serialises ioctl paths and protects @qpairs,
- *                      @hw_shutdown, and @have_qdma_handle.
+ *                      @buffers, @hw_shutdown, and @have_qdma_handle.
  * @qpairs:             XArray mapping qpair IDs (u32) to
  *                      &struct slash_qdma_qpair_entry pointers.  Using an
  *                      xarray gives us O(1) lookup, thread-safe auto-ID
  *                      allocation, and safe concurrent iteration during
  *                      teardown.
+ * @buffers:            Live persistent DMA buffers owned by this device.
  * @have_qdma_handle:   True once qdma_device_open() succeeds; false after
  *                      qdma_device_close().  Guards against use-after-close.
  * @have_board_slot:    True after the shared board allocator is acquired.
@@ -304,6 +306,7 @@ struct slash_qdma_dev {
     struct kref ref;
     struct mutex lock;
     struct xarray qpairs;
+    struct list_head buffers;
 
     /*
      * Initialization booleans.
@@ -628,6 +631,7 @@ struct slash_qdma_qpair_file_ctx {
  *              dma_addr filled in once at creation so transfers submit with
  *              req->dma_mapped = 1.
  * @dma_mapped: True once @sgl entries have been DMA-mapped.
+ * @device_node: Link in the owning device's live-buffer list.
  *
  * All expensive setup (page allocation, SGL construction, DMA mapping) happens
  * once at creation; the transfer fast path only slices @sgl, syncs the touched
@@ -642,6 +646,7 @@ struct slash_qdma_buf {
     struct page **pages;
     struct qdma_sw_sg *sgl;
     bool dma_mapped;
+    struct list_head device_node;
 };
 
 /* ─────────────────────────────────────────────────────────────────────
@@ -681,7 +686,9 @@ static int slash_qdma_ioctl_qpair_get_fd_w(struct slash_qdma_dev *qdma_dev,
                                            void __user *uarg);
 static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
                                           void __user *uarg);
+static void slash_qdma_buf_dma_unmap(struct slash_qdma_buf *buf);
 static void slash_qdma_buf_release(struct kref *ref);
+static inline void slash_qdma_buf_get(struct slash_qdma_buf *buf);
 static void slash_qdma_buf_put(struct slash_qdma_buf *buf);
 static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg);
 
@@ -1260,6 +1267,7 @@ static int slash_qdma_create_qdma_device(struct pci_dev *pdev, struct slash_qdma
     kref_init(&device->ref);
     mutex_init(&device->lock);
     xa_init_flags(&device->qpairs, XA_FLAGS_ALLOC);
+    INIT_LIST_HEAD(&device->buffers);
     device->hw_shutdown = false;
     pci_set_drvdata(pdev, device);
 
@@ -1296,7 +1304,7 @@ err_free:
  *   2. Deregister the character device (prevents new opens).
  *   3. Iterate all queue pairs: stop, remove each HW queue, erase from
  *      xarray, and drop the xarray's ref.
- *   4. Destroy the xarray.
+ *   4. Destroy the xarray and unmap live registered buffers.
  *   5. Close the libqdma device handle.
  *
  * Note: the device structure itself is freed later by the kref callback
@@ -1359,8 +1367,32 @@ static void slash_qdma_destroy_qdma_device(struct slash_qdma_dev *device)
             slash_qdma_qpair_put(entry);
         }
         xa_destroy(&device->qpairs);
+        mutex_unlock(&device->lock);
     }
 
+    /*
+     * Releasing a buffer takes the device lock, so it cannot be dropped from
+     * under one.  Claim one buffer at a time instead, with a reference so that
+     * a close racing with us cannot free it, and unmap outside the lock.
+     */
+    for (;;) {
+        struct slash_qdma_buf *buf;
+
+        mutex_lock(&device->lock);
+        buf = list_first_entry_or_null(&device->buffers,
+                                       struct slash_qdma_buf, device_node);
+        if (buf) {
+            list_del_init(&buf->device_node);
+            slash_qdma_buf_get(buf);
+        }
+        mutex_unlock(&device->lock);
+        if (!buf)
+            break;
+        slash_qdma_buf_dma_unmap(buf);
+        slash_qdma_buf_put(buf);
+    }
+
+    mutex_lock(&device->lock);
     /* Close the libqdma device handle, releasing HW resources. */
     if (device->have_qdma_handle) {
         SLASH_QDMA_OP_DEV_LOG(&device->pdev->dev,
@@ -2498,7 +2530,13 @@ static void slash_qdma_buf_release(struct kref *ref)
         container_of(ref, struct slash_qdma_buf, ref);
     struct slash_qdma_dev *qdma_dev = buf->qdma_dev;
 
-    slash_qdma_buf_dma_unmap(buf);
+    if (qdma_dev) {
+        mutex_lock(&qdma_dev->lock);
+        if (!list_empty(&buf->device_node))
+            list_del_init(&buf->device_node);
+        mutex_unlock(&qdma_dev->lock);
+        slash_qdma_buf_dma_unmap(buf);
+    }
     slash_qdma_buf_free_pages(buf);
     if (qdma_dev)
         kref_put(&qdma_dev->ref, slash_qdma_dev_release);
@@ -2700,15 +2738,16 @@ static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
     kref_get(&qdma_dev->ref);
     buf->qdma_dev = qdma_dev;
     buf->length = req.length;
+    INIT_LIST_HEAD(&buf->device_node);
 
     mutex_lock(&qdma_dev->lock);
     if (qdma_dev->hw_shutdown || !qdma_dev->have_qdma_handle) {
-        mutex_unlock(&qdma_dev->lock);
-        kref_put(&qdma_dev->ref, slash_qdma_dev_release);
-        kfree(buf);
-        return -ENODEV;
+        rv = -ENODEV;
+    } else {
+        rv = slash_qdma_buf_alloc(buf);
+        if (!rv)
+            list_add_tail(&buf->device_node, &qdma_dev->buffers);
     }
-    rv = slash_qdma_buf_alloc(buf);
     mutex_unlock(&qdma_dev->lock);
     if (rv < 0) {
         kref_put(&qdma_dev->ref, slash_qdma_dev_release);
