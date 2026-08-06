@@ -38,5 +38,12 @@ int slash_qdma_mock_qpair_get_fd(struct slash_qdma *qdma, uint32_t qid, int flag
 int slash_qdma_mock_qpair_get_fd_multi(struct slash_qdma *qdma,
                                        const uint32_t *qids,
                                        uint32_t qpair_count, int flags);
+int slash_qdma_mock_buffer_import(
+    struct slash_qdma *qdma, int dmabuf_fd, uint64_t offset, uint64_t length,
+    uint32_t *peer2peer, enum slash_qdma_transfer_hint *transfer_hint);
+ssize_t slash_qdma_mock_buffer_pread(int fd, void *buf, size_t count,
+                                     uint64_t offset);
+ssize_t slash_qdma_mock_buffer_pwrite(int fd, const void *buf, size_t count,
+                                      uint64_t offset);
 
 #endif /* LIBSLASH_QDMA_MOCK_H */

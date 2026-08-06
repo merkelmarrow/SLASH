@@ -24,6 +24,9 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 extern "C" {
@@ -133,6 +136,25 @@ TEST(QdmaNullTest, BufferCreate) {
 
     errno = 0;
     EXPECT_EQ(slash_qdma_qpair_buffer_create(-1, 4096, &buf), -1);
+    EXPECT_EQ(errno, EINVAL);
+}
+
+TEST(QdmaNullTest, BufferImport) {
+    slash_qdma fake{};
+
+    errno = 0;
+    EXPECT_EQ(slash_qdma_buffer_import(
+                  nullptr, 0, 0, 4096, nullptr, nullptr), -1);
+    EXPECT_EQ(errno, EINVAL);
+
+    errno = 0;
+    EXPECT_EQ(slash_qdma_buffer_import(
+                  &fake, -1, 0, 4096, nullptr, nullptr), -1);
+    EXPECT_EQ(errno, EINVAL);
+
+    errno = 0;
+    EXPECT_EQ(slash_qdma_buffer_import(
+                  &fake, 0, 0, 0, nullptr, nullptr), -1);
     EXPECT_EQ(errno, EINVAL);
 }
 
@@ -290,6 +312,54 @@ TEST_P(ParametrizedQdmaTest, BufferCreateTransfer) {
     EXPECT_EQ(close(queue_fd), 0);
     EXPECT_EQ(slash_qdma_qpair_stop(qdma_, qid), 0);
     EXPECT_EQ(slash_qdma_qpair_del(qdma_, qid), 0);
+}
+
+TEST_P(ParametrizedQdmaTest, ImportValidatesRange) {
+    if (!mock) {
+        GTEST_SKIP() << "requires an exported dma-buf";
+    }
+    int exportFd = memfd_create("slash_import_test", MFD_CLOEXEC);
+    ASSERT_GE(exportFd, 0);
+    ASSERT_EQ(ftruncate(exportFd, 8192), 0);
+    int verifierFd = fcntl(exportFd, F_DUPFD_CLOEXEC, 0);
+    ASSERT_GE(verifierFd, 0);
+
+    uint32_t peer2peer = 0;
+    slash_qdma_transfer_hint hint{};
+    int importedFd = slash_qdma_buffer_import(
+        qdma_, exportFd, 4096, 4096, &peer2peer, &hint);
+    ASSERT_GE(importedFd, 0);
+    EXPECT_EQ(peer2peer, 1u);
+    EXPECT_EQ(hint, SLASH_QDMA_TRANSFER_HINT_SINGLE_QPAIR);
+    EXPECT_NE(fcntl(importedFd, F_GETFD) & FD_CLOEXEC, 0);
+
+    /* The registered range outlives the exporter fd the caller passed in. */
+    close(exportFd);
+    EXPECT_NE(fcntl(importedFd, F_GETFD), -1);
+    close(importedFd);
+
+    /* A range ending exactly at the end of the exporter is in bounds. */
+    int exactEndFd = slash_qdma_buffer_import(
+        qdma_, verifierFd, 4096, 4096, nullptr, nullptr);
+    ASSERT_GE(exactEndFd, 0);
+    close(exactEndFd);
+
+    errno = 0;
+    EXPECT_EQ(slash_qdma_buffer_import(
+                  qdma_, verifierFd, 4096, 8192, nullptr, nullptr), -1);
+    EXPECT_EQ(errno, EINVAL);
+
+    errno = 0;
+    EXPECT_EQ(slash_qdma_buffer_import(
+                  qdma_, verifierFd, UINT64_MAX, 1, nullptr, nullptr), -1);
+    EXPECT_EQ(errno, EINVAL);
+
+    close(verifierFd);
+
+    errno = 0;
+    EXPECT_EQ(slash_qdma_buffer_import(
+                  qdma_, verifierFd, 0, 1, nullptr, nullptr), -1);
+    EXPECT_EQ(errno, EBADF);
 }
 
 TEST_P(ParametrizedQdmaTest, QpairAddAcceptsKeyholeAperture) {

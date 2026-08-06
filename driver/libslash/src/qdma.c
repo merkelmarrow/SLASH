@@ -191,7 +191,8 @@ static ssize_t qdma_fallback_subxfer(int qpair_fd,
         ssize_t w;
 
         if (x->direction == SLASH_QDMA_XFER_H2C) {
-            r = pread(x->buf_fd, tmp, chunk, (off_t)(x->buf_offset + done));
+            r = slash_qdma_mock_buffer_pread(
+                x->buf_fd, tmp, chunk, x->buf_offset + done);
             if (r <= 0) {
                 free(tmp);
                 return -1;
@@ -203,7 +204,8 @@ static ssize_t qdma_fallback_subxfer(int qpair_fd,
                 free(tmp);
                 return -1;
             }
-            w = pwrite(x->buf_fd, tmp, (size_t)r, (off_t)(x->buf_offset + done));
+            w = slash_qdma_mock_buffer_pwrite(
+                x->buf_fd, tmp, (size_t)r, x->buf_offset + done);
         }
 
         if (w != r) {
@@ -486,6 +488,37 @@ int slash_qdma_qpair_buffer_create(int qpair_fd, uint64_t length,
     }
 
     return qdma_buffer_create_on_fd(qpair_fd, length, buf_out);
+}
+
+int slash_qdma_buffer_import(
+    struct slash_qdma *qdma, int dmabuf_fd, uint64_t offset, uint64_t length,
+    uint32_t *peer2peer, enum slash_qdma_transfer_hint *transfer_hint)
+{
+    struct slash_qdma_buf_import req;
+    int fd;
+
+    if (qdma == NULL || dmabuf_fd < 0 || length == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (qdma->priv)
+        return slash_qdma_mock_buffer_import(
+            qdma, dmabuf_fd, offset, length, peer2peer, transfer_hint);
+
+    memset(&req, 0, sizeof(req));
+    req.size = sizeof(req);
+    req.flags = O_CLOEXEC;
+    req.dmabuf_fd = dmabuf_fd;
+    req.offset = offset;
+    req.length = length;
+    fd = ioctl(qdma->fd, SLASH_QDMA_IOCTL_BUF_IMPORT, &req);
+    if (fd < 0)
+        return -1;
+    if (peer2peer)
+        *peer2peer = req.peer2peer;
+    if (transfer_hint)
+        *transfer_hint = req.transfer_hint;
+    return fd;
 }
 
 int slash_qdma_buffer_destroy(struct slash_qdma_buffer *buf)

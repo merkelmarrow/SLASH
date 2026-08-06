@@ -216,6 +216,26 @@ int slash_qdma_qpair_buffer_create(int qpair_fd, uint64_t length,
                                    struct slash_qdma_buffer *buf_out);
 
 /**
+ * @brief Import a dma-buf range into a QDMA device.
+ *
+ * @param qdma         Open QDMA handle for the target device.
+ * @param dmabuf_fd    Exported dma-buf fd.
+ * @param offset       Logical range start within the exported object.
+ * @param length       Logical range length.
+ * @param peer2peer    Optional output for kernel peer-capability metadata.
+ * @param transfer_hint Optional output transfer scheduling hint.
+ *
+ * Imported buffers support one synchronous C2H transfer at a time. They do
+ * not support H2C, batch transfer, io_uring, or mmap. Close the returned fd
+ * to release the imported dma-buf reference.
+ *
+ * @return Registered buffer fd on success, -1 on failure with errno set.
+ */
+int slash_qdma_buffer_import(
+    struct slash_qdma *qdma, int dmabuf_fd, uint64_t offset, uint64_t length,
+    uint32_t *peer2peer, enum slash_qdma_transfer_hint *transfer_hint);
+
+/**
  * @brief Release a buffer created with slash_qdma_buffer_create() or
  *        slash_qdma_qpair_buffer_create().
  *

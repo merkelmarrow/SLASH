@@ -33,14 +33,15 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #define QDMA_MOCK_MAX_QUEUES 64
-
 struct slash_qdma_mock_qpair {
     bool in_use;
     bool started;
@@ -50,6 +51,41 @@ struct slash_qdma_mock_qpair {
 struct slash_qdma_mock {
     struct slash_qdma_mock_qpair queues[QDMA_MOCK_MAX_QUEUES];
 };
+
+/*
+ * The mock represents an imported range by its own file description on the
+ * exporter's file, positioned at the base of the registered range.  Both hooks
+ * below add that position to the caller's offset, as the driver adds the
+ * registered base to the sub-transfer offset.
+ *
+ * The base rides in the file position rather than a lookup table because the
+ * mock has no release hook.  It never learns that the caller closed an imported
+ * fd, so a table keyed by fd number would go stale and silently mis-offset a
+ * later buffer that reused the number.  A file position lives and dies with the
+ * file description it belongs to.
+ *
+ * Buffers the mock creates itself are memfds left at position zero, so the same
+ * arithmetic is a no-op for them and neither hook has to tell the two apart.
+ */
+ssize_t slash_qdma_mock_buffer_pread(int fd, void *buf, size_t count,
+                                     uint64_t offset)
+{
+    off_t base = lseek(fd, 0, SEEK_CUR);
+
+    if (base < 0)
+        return -1;
+    return pread(fd, buf, count, base + (off_t)offset);
+}
+
+ssize_t slash_qdma_mock_buffer_pwrite(int fd, const void *buf, size_t count,
+                                      uint64_t offset)
+{
+    off_t base = lseek(fd, 0, SEEK_CUR);
+
+    if (base < 0)
+        return -1;
+    return pwrite(fd, buf, count, base + (off_t)offset);
+}
 
 static struct slash_qdma_mock *mock_ctx(struct slash_qdma *qdma)
 {
@@ -298,5 +334,43 @@ int slash_qdma_mock_qpair_get_fd_multi(struct slash_qdma *qdma,
     }
 
     return new_fd;
+}
+
+int slash_qdma_mock_buffer_import(
+    struct slash_qdma *qdma, int dmabuf_fd, uint64_t offset, uint64_t length,
+    uint32_t *peer2peer, enum slash_qdma_transfer_hint *transfer_hint)
+{
+    char path[64];
+    struct stat st;
+    int imported_fd;
+    int saved_errno;
+
+    if (qdma == NULL || qdma->priv == NULL || fstat(dmabuf_fd, &st) != 0)
+        return -1;
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        offset > (uint64_t)st.st_size ||
+        length > (uint64_t)st.st_size - offset) {
+        errno = EINVAL;
+        return -1;
+    }
+    /*
+     * Reopen rather than dup: a dup would share the caller's file position, so
+     * the base has to go on a description the mock owns.
+     */
+    (void) snprintf(path, sizeof(path), "/proc/self/fd/%d", dmabuf_fd);
+    imported_fd = open(path, O_RDWR | O_CLOEXEC);
+    if (imported_fd < 0)
+        return -1;
+    if (lseek(imported_fd, (off_t)offset, SEEK_SET) < 0) {
+        saved_errno = errno;
+        (void) close(imported_fd);
+        errno = saved_errno;
+        return -1;
+    }
+    if (peer2peer)
+        *peer2peer = 1;
+    if (transfer_hint)
+        *transfer_hint = SLASH_QDMA_TRANSFER_HINT_SINGLE_QPAIR;
+    return imported_fd;
 }
 
