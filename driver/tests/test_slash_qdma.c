@@ -14,10 +14,22 @@
 #include "slash_test_helpers.h"
 
 #include <linux/dma-heap.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <time.h>
 
 #define TRANSFER_SIZE 4096
+
+/*
+ * A single 4 KiB transfer takes microseconds. Anything above this means the
+ * caller is blocked rather than slow, which is the symptom the two reservation
+ * stress tests below are looking for.
+ */
+#define STRESS_XFER_LIMIT_MS 2000
+
+/* Enough for 1000 iterations plus two contending threads on a loaded machine. */
+#define STRESS_TIMEOUT_S 300
 
 /* ---------- helpers ---------- */
 
@@ -547,6 +559,118 @@ TEST_F(qdma, buf_import_amdgpu_c2h_content)
 	close(owned_fd);
 	close(imported_fd);
 	munmap(dmabuf_map, 2 * TRANSFER_SIZE);
+	close(dmabuf_fd);
+}
+
+static uint64_t monotonic_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+struct import_close_loop {
+	int ctl_fd;
+	int dmabuf_fd;
+	uint64_t offset;
+	_Atomic int stop;
+	int iterations;
+	int err;
+};
+
+/* Register and unregister a range of one dma-buf until asked to stop. */
+static void *import_close_worker(void *arg)
+{
+	struct import_close_loop *loop = arg;
+
+	while (!loop->stop) {
+		int fd = slash_qdma_buf_import(loop->ctl_fd, loop->dmabuf_fd,
+					       loop->offset, TRANSFER_SIZE,
+					       NULL, NULL);
+
+		if (fd < 0) {
+			loop->err = fd;
+			return NULL;
+		}
+		close(fd);
+		loop->iterations++;
+	}
+	return NULL;
+}
+
+/*
+ * Two registrations of one dma-buf share the exporter's reservation object.
+ * Transferring into one while the other is unregistered exercises both
+ * orderings of that reservation object against the driver's device lock: the
+ * transfer path takes the device lock to claim a queue pair, and
+ * unregistering takes the device lock before dma_buf_detach() takes the
+ * reservation object.
+ *
+ * A driver that takes them in both orders wedges here rather than failing,
+ * and every later ioctl on the card blocks behind it, so this is gated and
+ * needs a machine where the module can be reloaded. A CONFIG_PROVE_LOCKING
+ * build reports the ordering on the first transfer and unregister, without
+ * the race having to be won.
+ */
+TEST_F_TIMEOUT(qdma, buf_import_amdgpu_unregister_during_transfer,
+	       STRESS_TIMEOUT_S)
+{
+	struct import_close_loop loop;
+	pthread_t closer;
+	int dmabuf_fd;
+	int xfer_fd;
+	int i;
+
+	if (getenv("SLASH_TEST_DESTRUCTIVE") == NULL)
+		SKIP(return, "can wedge the card until the module is reloaded. "
+		     "set SLASH_TEST_DESTRUCTIVE=1 to run");
+
+	dmabuf_fd = slash_test_amdgpu_dmabuf_alloc(2 * TRANSFER_SIZE);
+	if (dmabuf_fd == -ENOENT)
+		SKIP(return, "amdgpu render node unavailable");
+	ASSERT_GE(dmabuf_fd, 0);
+
+	xfer_fd = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, 0,
+					TRANSFER_SIZE, NULL, NULL);
+	ASSERT_GE(xfer_fd, 0);
+	bring_up_qpair(_metadata, self, 0x2);
+	ASSERT_GE(self->io_fd, 0);
+
+	loop.ctl_fd = self->ctl_fd;
+	loop.dmabuf_fd = dmabuf_fd;
+	loop.offset = TRANSFER_SIZE;
+	loop.stop = 0;
+	loop.iterations = 0;
+	loop.err = 0;
+	ASSERT_EQ(0, pthread_create(&closer, NULL, import_close_worker, &loop));
+
+	for (i = 0; i < 1000; i++) {
+		uint64_t started = monotonic_ms();
+		long ret = qdma_buf_transfer(self->io_fd, xfer_fd, 0,
+					     SLASH_TEST_HBM_BASE,
+					     TRANSFER_SIZE,
+					     SLASH_QDMA_XFER_C2H);
+		uint64_t elapsed = monotonic_ms() - started;
+
+		if (ret != TRANSFER_SIZE) {
+			EXPECT_EQ(TRANSFER_SIZE, ret);
+			break;
+		}
+		if (elapsed > STRESS_XFER_LIMIT_MS) {
+			TH_LOG("transfer %d blocked for %llu ms",
+			       i, (unsigned long long)elapsed);
+			EXPECT_LE(elapsed, (uint64_t)STRESS_XFER_LIMIT_MS);
+			break;
+		}
+	}
+
+	loop.stop = 1;
+	ASSERT_EQ(0, pthread_join(closer, NULL));
+	EXPECT_EQ(0, loop.err);
+	EXPECT_GT(loop.iterations, 0);
+
+	close(xfer_fd);
 	close(dmabuf_fd);
 }
 

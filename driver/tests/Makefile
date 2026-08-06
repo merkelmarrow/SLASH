@@ -7,6 +7,8 @@ CC       ?= gcc
 CFLAGS   ?= -Wall -Werror -O2
 CFLAGS   += -I../libslash/include
 
+test_slash_qdma: CFLAGS += -pthread
+
 TESTS    := test_slash_ctldev test_slash_qdma test_slash_hotplug
 
 HEADERS  := kselftest.h kselftest_harness.h dmabuf_test_helpers.h \
