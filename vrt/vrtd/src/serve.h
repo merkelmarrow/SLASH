@@ -50,6 +50,12 @@
 
 struct device;
 
+enum client_pending_dmabuf_op {
+    CLIENT_DMABUF_NONE = 0,
+    CLIENT_DMABUF_REGISTER,
+    CLIENT_DMABUF_UNREGISTER,
+};
+
 /**
  * @brief Per-client connection state for the vrtd daemon.
  *
@@ -92,6 +98,12 @@ struct client {
     bool have_new_response;
     /** @brief True while an asynchronous bitstream design write is in progress for this client. */
     bool pending_design_write;
+    /** @brief Dma-buf operation currently running for this client. */
+    enum client_pending_dmabuf_op pending_dmabuf_op;
+    /** @brief Exact registry slot for the pending dma-buf operation. */
+    uint32_t pending_dmabuf_handle;
+    /** @brief Exact registry generation for the pending dma-buf operation. */
+    uint64_t pending_dmabuf_generation;
     /** @brief The device on which the pending asynchronous design write is running (non-owning). */
     struct device *pending_design_write_device;
     /** @brief True while an asynchronous device operation is in progress for this client. */
@@ -196,10 +208,11 @@ void client_claim_out_fds(struct client *client, uint16_t opcode);
 int on_client_io(sd_event_source *s, int fd, uint32_t revents, void *user);
 
 /**
- * @brief Completion callback for asynchronous operations.
+ * @brief Completion callback for finishing asynchronous operations.
  *
- * Invoked by the systemd event loop once a worker thread has raised the
- * daemon's completion signal, to finalize the responses that are now ready.
+ * Runs when a worker thread raises the daemon's completion signal.  Maintains
+ * the dma-buf registry, collects finished device jobs and client operations,
+ * and prepares the responses they produced.
  *
  * @param s       The event source watching the completion signal.
  * @param fd      The completion eventfd.

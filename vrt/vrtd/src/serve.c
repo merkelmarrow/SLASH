@@ -37,8 +37,8 @@
  *
  * ## Client state machine
  *
- * Each client processes one request at a time.  Four boolean flags track
- * the progress of that single in-flight request:
+ * Each client processes one request at a time.  State flags track the
+ * progress of that single in-flight request:
  *
  *   have_request          -- A complete request message has been received into
  *                            client->inb and is ready for dispatch.
@@ -48,13 +48,10 @@
  *                            attempt an immediate send in the same event
  *                            callback rather than waiting for the next
  *                            EPOLLOUT wakeup.
- *   pending_design_write  -- The DESIGN_WRITE request has been submitted
- *                            asynchronously and the client is blocked until
- *                            the transfer completes.  While this flag is set,
- *                            have_request remains true and no new EPOLLIN
- *                            events are armed, so the client cannot send
- *                            another request.  Completion is polled by
- *                            on_event_completion().
+ *   pending_*             An asynchronous request remains in flight.
+ *                         While set, have_request remains true and EPOLLIN
+ *                         stays disarmed until the completion handler prepares
+ *                         the response.
  *
  * Typical synchronous request lifecycle:
  *
@@ -64,15 +61,19 @@
  *   3. EPOLLOUT fires -> client_handle_out()  -> have_response = false
  *      (or immediately via have_new_response in the same callback)
  *
- * Asynchronous DESIGN_WRITE lifecycle:
+ * Asynchronous request lifecycle:
  *
  *   1. EPOLLIN fires  -> client_handle_in()   -> have_request = true
- *   2. client_handle_request() submits async write
- *      -> pending_design_write = true, response deferred
- *   3. on_event_completion() prepares the response
- *      -> on completion: have_response = true, have_request = false,
- *         pending_design_write = false
+ *   2. client_handle_request() submits work to a thread and marks it pending
+ *   3. the worker publishes its result and raises the completion signal
+ *      -> on_event_completion(): have_response = true, have_request = false,
+ *         pending flag = false
  *   4. EPOLLOUT fires -> client_handle_out()  -> have_response = false
+ *
+ * The daemon answers a request exactly once and keeps EPOLLIN disarmed until
+ * it does, so a client cannot tell whether the answer came from a worker
+ * finishing or from the handler running inline.  How completion reaches the
+ * loop is therefore private to the daemon, and completion.h describes it.
  *
  * ## FD passing via SCM_RIGHTS
  *
@@ -83,6 +84,8 @@
  *     - DESIGN_WRITE: The client sends an fd to the bitstream file that the
  *       daemon reads from asynchronously.  client_handle_in() extracts exactly
  *       one fd from the cmsg ancillary data and stores it in client->in_fd.
+ *     - CFGMEM_PROGRAM and CFGMEM_PROGRAM_START: The client sends one PDI fd.
+ *     - DMABUF_REGISTER: The client sends one dma-buf fd.
  *
  *   Outbound (daemon -> client):
  *     - GET_BAR_FD: Sends a BAR mmap-able fd.
@@ -134,6 +137,7 @@
 #include "auth.h"
 #include "clock.h"
 #include "design_writer.h"
+#include "dmabuf_registry.h"
 #include "flash.h"
 #include "flash_worker.h"
 #include "hotplug.h"
@@ -155,6 +159,7 @@ static int client_handle_in(struct client *client);
 static int client_handle_out(struct client *client);
 static int client_handle_request(struct client *client);
 static int client_finalize_pending_design_write(struct client *client);
+static int client_finalize_pending_dmabuf(struct client *client);
 static bool any_design_write_active(struct vrtd *state);
 static bool client_request_is_cfgmem_status(struct client *client);
 static void client_deliver_async_device_op_result(struct client *client, uint16_t result);
@@ -254,6 +259,20 @@ static uint16_t client_handle_request_buffer_close(
     struct vrtd_resp_buffer_close *resp_body,
     uint16_t *resp_size
 );
+static uint16_t client_handle_request_dmabuf_register(
+    struct client *client,
+    const struct vrtd_req_dmabuf_register *req_body,
+    uint16_t req_size,
+    struct vrtd_resp_dmabuf_register *resp_body,
+    uint16_t *resp_size
+);
+static uint16_t client_handle_request_dmabuf_unregister(
+    struct client *client,
+    const struct vrtd_req_dmabuf_unregister *req_body,
+    uint16_t req_size,
+    struct vrtd_resp_dmabuf_unregister *resp_body,
+    uint16_t *resp_size
+);
 static uint16_t client_handle_request_design_write(
     struct client *client,
     const struct vrtd_req_design_write *req_body,
@@ -348,6 +367,8 @@ static const char *vrtd_opcode_to_string(uint16_t opcode)
     case VRTD_REQ_GET_SENSOR_INFO:   return "GET_SENSOR_INFO";
     case VRTD_REQ_BUFFER_OPEN_RAW:   return "BUFFER_OPEN_RAW";
     case VRTD_REQ_SET_SHELL_STATE:   return "SET_SHELL_STATE";
+    case VRTD_REQ_DMABUF_REGISTER:   return "DMABUF_REGISTER";
+    case VRTD_REQ_DMABUF_UNREGISTER: return "DMABUF_UNREGISTER";
     default:                         return "UNKNOWN";
     }
 }
@@ -643,6 +664,9 @@ void cleanup_client(struct client *client)
     }
 
     cleanup_client_buffers(client);
+    if (client->state != NULL)
+        dmabuf_registry_revoke_owner(client->state->dmabuf_registry,
+                                     client->conn_id);
 
     gid_t_array_free(&client->gids);
 
@@ -839,7 +863,7 @@ static void account_async_work(struct vrtd *state, uint64_t started_nsec,
 }
 
 /**
- * Completion callback for asynchronous client work.
+ * Completion callback for registry maintenance and asynchronous client work.
  *
  * Runs on the event-loop thread once a worker has raised the daemon's
  * completion signal, and turns the published results into client responses.
@@ -873,6 +897,8 @@ int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user
 
     completion_signal_drain(state->completions);
 
+    dmabuf_registry_maintain(state->dmabuf_registry);
+
     /*
      * Async device operations hold the device list exclusively.  While one runs,
      * look for its completion and keep every other client request deferred.
@@ -902,18 +928,21 @@ int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user
 
         visits++;
 
-        if (client->pending_design_write) {
+        if (client->pending_design_write ||
+            client->pending_dmabuf_op != CLIENT_DMABUF_NONE) {
             polls++;
         }
 
         ret = client_finalize_pending_design_write(client);
         PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to finalize deferred design write");
 
-        /*
-         * client_finalize_pending_design_write() returns 1 when the write
-         * finished and the response was prepared.  In that case, re-arm the
-         * client's epoll events so that EPOLLOUT triggers a send.
-         */
+        if (ret == 0) {
+            ret = client_finalize_pending_dmabuf(client);
+            PROPAGATE_ERROR_LOG(ret, LOG_ERR,
+                                "Failed to finalize dma-buf operation");
+        }
+
+        /* Re-arm output when any finalizer prepared a response. */
         if (ret == 1) {
             completions++;
             ret = client_update_wanted_epoll_events(client, client->event_source);
@@ -1206,12 +1235,8 @@ retry:
  * QDMA_QPAIR_GET_FD, BUFFER_OPEN) also write to client->out_fd and
  * client->have_out_fd.
  *
- * Special case -- DESIGN_WRITE:
- *   The handler submits the write asynchronously and sets
- *   client->pending_design_write.  In that case this function returns early
- *   *without* marking have_response or clearing have_request.  The response
- *   is deferred until client_finalize_pending_design_write() detects
- *   completion.
+ * Asynchronous handlers leave the request pending. Their responses are
+ * prepared by deferred work.
  *
  * For all other (synchronous) opcodes, after the handler returns:
  *   - have_request is cleared
@@ -1458,6 +1483,22 @@ static int client_handle_request(struct client *client)
                 &size
             );
         break;
+    case VRTD_REQ_DMABUF_REGISTER:
+        resp_header->ret = client_handle_request_dmabuf_register(
+            client,
+            CLIENT_IN_BODY(*client, vrtd_req_dmabuf_register),
+            req_header->size,
+            CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_register),
+            &size);
+        break;
+    case VRTD_REQ_DMABUF_UNREGISTER:
+        resp_header->ret = client_handle_request_dmabuf_unregister(
+            client,
+            CLIENT_IN_BODY(*client, vrtd_req_dmabuf_unregister),
+            req_header->size,
+            CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_unregister),
+            &size);
+        break;
 
     default:
         LOG(LOG_WARNING, "Unknown opcode=%u from uid=%u conn_id=%llu",
@@ -1469,15 +1510,10 @@ static int client_handle_request(struct client *client)
         break;
     }
 
-    /*
-     * DESIGN_WRITE and async device operations are asynchronous: the handler
-     * hands the work to a background worker and sets the corresponding pending
-     * flag.  The response is prepared later (by
-     * client_finalize_pending_design_write() or
-     * process_async_device_op_completion()), so do not transition the state
-     * machine yet.
-     */
-    if (client->pending_design_write || client->pending_async_device_op) {
+    /* Deferred work owns the state transition for asynchronous requests. */
+    if (client->pending_design_write ||
+        client->pending_dmabuf_op != CLIENT_DMABUF_NONE ||
+        client->pending_async_device_op) {
         return 0;
     }
 
@@ -1600,6 +1636,52 @@ static int client_finalize_pending_design_write(struct client *client)
     client->have_response = true;
     client->have_new_response = true;
 
+    return 1;
+}
+
+static int client_finalize_pending_dmabuf(struct client *client)
+{
+    struct vrtd_resp_header *resp_header;
+    struct vrtd_req_header *req_header;
+    bool done = false;
+    uint16_t result;
+
+    if (client == NULL || client->pending_dmabuf_op == CLIENT_DMABUF_NONE)
+        return 0;
+    struct dmabuf_registry_ticket ticket = {
+        .handle = client->pending_dmabuf_handle,
+        .generation = client->pending_dmabuf_generation,
+    };
+    if (client->pending_dmabuf_op == CLIENT_DMABUF_REGISTER) {
+        struct vrtd_resp_dmabuf_register *body =
+            CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_register);
+        result = dmabuf_registry_register_poll(
+            client->state->dmabuf_registry, client->conn_id, ticket, &done,
+            body);
+    } else {
+        result = dmabuf_registry_unregister_poll(
+            client->state->dmabuf_registry, client->conn_id, ticket, &done);
+    }
+    if (!done)
+        return 0;
+    req_header = CLIENT_IN_HEADER(*client);
+    resp_header = CLIENT_OUT_HEADER(*client);
+    resp_header->seqno = req_header->seqno;
+    resp_header->ret = result;
+    if (client->pending_dmabuf_op == CLIENT_DMABUF_REGISTER) {
+        resp_header->size = result == VRTD_RET_OK ?
+            sizeof(struct vrtd_resp_dmabuf_register) : 0;
+    } else {
+        struct vrtd_resp_dmabuf_unregister *body =
+            CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_unregister);
+        resp_header->size = result == VRTD_RET_OK ? sizeof(*body) : 0;
+        if (result == VRTD_RET_OK)
+            body->zero = 0;
+    }
+    client->pending_dmabuf_op = CLIENT_DMABUF_NONE;
+    client->have_request = false;
+    client->have_response = true;
+    client->have_new_response = true;
     return 1;
 }
 
@@ -1795,7 +1877,9 @@ static int drain_deferred_requests(struct vrtd *state, uint64_t *visits,
             i++;
             continue;
         }
-        if (client->pending_design_write || client->pending_async_device_op) {
+        if (client->pending_design_write ||
+            client->pending_dmabuf_op != CLIENT_DMABUF_NONE ||
+            client->pending_async_device_op) {
             i++;
             continue;
         }
@@ -3464,6 +3548,80 @@ static uint16_t client_handle_request_buffer_close(
     resp_body->zero = 0;
     *resp_size = sizeof(*resp_body);
     return VRTD_RET_OK;
+}
+
+static uint16_t client_handle_request_dmabuf_register(
+    struct client *client,
+    const struct vrtd_req_dmabuf_register *req_body,
+    uint16_t req_size,
+    struct vrtd_resp_dmabuf_register *resp_body,
+    uint16_t *resp_size)
+{
+    int auth;
+
+    *resp_size = 0;
+    if (req_size != sizeof(*req_body))
+        return VRTD_RET_BAD_REQUEST;
+    if (req_body->flags != 0 || req_body->reserved[0] != 0 ||
+        req_body->reserved[1] != 0 || req_body->length == 0)
+        return VRTD_RET_INVALID_ARGUMENT;
+    auth = auth_request_dmabuf_register(client, req_body);
+    if (auth < 0)
+        return VRTD_RET_INTERNAL_ERROR;
+    if (auth == 0)
+        return VRTD_RET_AUTH_ERROR;
+    if (req_body->dev_number >= client->state->devices.len ||
+        client->state->devices.d[req_body->dev_number] == NULL)
+        return VRTD_RET_NOEXIST;
+    if (client->state->devices.d[req_body->dev_number]
+            ->dmabuf_import_endpoint == NULL)
+        return VRTD_RET_UNSUPPORTED;
+    if (!client->have_in_fd || client->in_fd < 0)
+        return VRTD_RET_BAD_REQUEST;
+
+    struct dmabuf_registry_ticket ticket;
+    uint16_t ret = dmabuf_registry_register_start(
+        client->state->dmabuf_registry,
+        client->state->devices.d[req_body->dev_number], client->conn_id,
+        client->uid, client->in_fd, req_body->offset, req_body->length,
+        &ticket);
+    if (ret == VRTD_RET_OK) {
+        client->in_fd = -1;
+        client->have_in_fd = false;
+        client->pending_dmabuf_op = CLIENT_DMABUF_REGISTER;
+        client->pending_dmabuf_handle = ticket.handle;
+        client->pending_dmabuf_generation = ticket.generation;
+    }
+    (void)resp_body;
+    return ret;
+}
+
+static uint16_t client_handle_request_dmabuf_unregister(
+    struct client *client,
+    const struct vrtd_req_dmabuf_unregister *req_body,
+    uint16_t req_size,
+    struct vrtd_resp_dmabuf_unregister *resp_body,
+    uint16_t *resp_size)
+{
+    *resp_size = 0;
+    if (req_size != sizeof(*req_body))
+        return VRTD_RET_BAD_REQUEST;
+    if (req_body->flags != 0 || req_body->registration_token.reserved != 0 ||
+        req_body->reserved[0] != 0 || req_body->reserved[1] != 0 ||
+        req_body->reserved[2] != 0)
+        return VRTD_RET_INVALID_ARGUMENT;
+
+    struct dmabuf_registry_ticket ticket;
+    uint16_t ret = dmabuf_registry_unregister_start(
+        client->state->dmabuf_registry, client->conn_id,
+        req_body->registration_token, &ticket);
+    if (ret == VRTD_RET_OK) {
+        client->pending_dmabuf_op = CLIENT_DMABUF_UNREGISTER;
+        client->pending_dmabuf_handle = ticket.handle;
+        client->pending_dmabuf_generation = ticket.generation;
+    }
+    (void)resp_body;
+    return ret;
 }
 
 /* ---- CLOCK_OP ----------------------------------------------------------- */
