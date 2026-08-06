@@ -599,6 +599,34 @@ static void *import_close_worker(void *arg)
 	return NULL;
 }
 
+struct xfer_loop {
+	int io_fd;
+	int buf_fd;
+	uint64_t dev_addr;
+	_Atomic int stop;
+	int iterations;
+	long err;
+};
+
+/* Transfer into one registered range until asked to stop. */
+static void *xfer_worker(void *arg)
+{
+	struct xfer_loop *loop = arg;
+
+	while (!loop->stop) {
+		long ret = qdma_buf_transfer(loop->io_fd, loop->buf_fd, 0,
+					     loop->dev_addr, TRANSFER_SIZE,
+					     SLASH_QDMA_XFER_C2H);
+
+		if (ret != TRANSFER_SIZE) {
+			loop->err = ret;
+			return NULL;
+		}
+		loop->iterations++;
+	}
+	return NULL;
+}
+
 /*
  * Two registrations of one dma-buf share the exporter's reservation object.
  * Transferring into one while the other is unregistered exercises both
@@ -670,6 +698,101 @@ TEST_F_TIMEOUT(qdma, buf_import_amdgpu_unregister_during_transfer,
 	EXPECT_EQ(0, loop.err);
 	EXPECT_GT(loop.iterations, 0);
 
+	close(xfer_fd);
+	close(dmabuf_fd);
+}
+
+/*
+ * Two actors on one reservation object are not enough to close the cycle,
+ * three are.  A transfer waiting for the fences on the reservation, a second
+ * transfer that has already published its fence and now wants the device lock,
+ * and an unregister holding the device lock while it waits for the
+ * reservation, make a ring in which the second fence cannot signal until the
+ * unregister lets go.
+ *
+ * No edge of that ring is a second lock acquisition, so lockdep says nothing
+ * even where it is compiled in, and nothing times the fence wait out, so a
+ * driver that allows the ring wedges in it. Every other client of the card
+ * then waits on the device lock behind it, so this is gated and needs a
+ * machine where the module can be reloaded.
+ */
+TEST_F_TIMEOUT(qdma, buf_import_amdgpu_three_actors_on_one_reservation,
+	       STRESS_TIMEOUT_S)
+{
+	struct import_close_loop closer_loop;
+	struct xfer_loop peer_loop;
+	pthread_t closer;
+	pthread_t peer;
+	int dmabuf_fd;
+	int xfer_fd;
+	int peer_fd;
+	int i;
+
+	if (getenv("SLASH_TEST_DESTRUCTIVE") == NULL)
+		SKIP(return, "can wedge the card until the module is reloaded. "
+		     "set SLASH_TEST_DESTRUCTIVE=1 to run");
+
+	dmabuf_fd = slash_test_amdgpu_dmabuf_alloc(3 * TRANSFER_SIZE);
+	if (dmabuf_fd == -ENOENT)
+		SKIP(return, "amdgpu render node unavailable");
+	ASSERT_GE(dmabuf_fd, 0);
+
+	xfer_fd = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, 0,
+					TRANSFER_SIZE, NULL, NULL);
+	ASSERT_GE(xfer_fd, 0);
+	peer_fd = slash_qdma_buf_import(self->ctl_fd, dmabuf_fd, TRANSFER_SIZE,
+					TRANSFER_SIZE, NULL, NULL);
+	ASSERT_GE(peer_fd, 0);
+	bring_up_qpair(_metadata, self, 0x2);
+	ASSERT_GE(self->io_fd, 0);
+
+	peer_loop.io_fd = self->io_fd;
+	peer_loop.buf_fd = peer_fd;
+	peer_loop.dev_addr = SLASH_TEST_HBM_BASE + TRANSFER_SIZE;
+	peer_loop.stop = 0;
+	peer_loop.iterations = 0;
+	peer_loop.err = 0;
+	ASSERT_EQ(0, pthread_create(&peer, NULL, xfer_worker, &peer_loop));
+
+	closer_loop.ctl_fd = self->ctl_fd;
+	closer_loop.dmabuf_fd = dmabuf_fd;
+	closer_loop.offset = 2 * TRANSFER_SIZE;
+	closer_loop.stop = 0;
+	closer_loop.iterations = 0;
+	closer_loop.err = 0;
+	ASSERT_EQ(0, pthread_create(&closer, NULL, import_close_worker,
+				    &closer_loop));
+
+	for (i = 0; i < 1000; i++) {
+		uint64_t started = monotonic_ms();
+		long ret = qdma_buf_transfer(self->io_fd, xfer_fd, 0,
+					     SLASH_TEST_HBM_BASE,
+					     TRANSFER_SIZE,
+					     SLASH_QDMA_XFER_C2H);
+		uint64_t elapsed = monotonic_ms() - started;
+
+		if (ret != TRANSFER_SIZE) {
+			EXPECT_EQ(TRANSFER_SIZE, ret);
+			break;
+		}
+		if (elapsed > STRESS_XFER_LIMIT_MS) {
+			TH_LOG("transfer %d blocked for %llu ms",
+			       i, (unsigned long long)elapsed);
+			EXPECT_LE(elapsed, (uint64_t)STRESS_XFER_LIMIT_MS);
+			break;
+		}
+	}
+
+	peer_loop.stop = 1;
+	closer_loop.stop = 1;
+	ASSERT_EQ(0, pthread_join(peer, NULL));
+	ASSERT_EQ(0, pthread_join(closer, NULL));
+	EXPECT_EQ(0, peer_loop.err);
+	EXPECT_EQ(0, closer_loop.err);
+	EXPECT_GT(peer_loop.iterations, 0);
+	EXPECT_GT(closer_loop.iterations, 0);
+
+	close(peer_fd);
 	close(xfer_fd);
 	close(dmabuf_fd);
 }
