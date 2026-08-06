@@ -46,6 +46,7 @@
 #ifndef VRTD_WIRE_H
 #define VRTD_WIRE_H
 
+#include <assert.h>
 #include <stdint.h>
 
 #include <slash/uapi/slash_interface.h>
@@ -122,6 +123,12 @@ enum vrtd_opcode {
     /** Set vrtd's in-memory shell/JTAG state for a device. */
     VRTD_REQ_SET_SHELL_STATE,
 
+    /** Register a session-scoped dma-buf range through SCM_RIGHTS. */
+    VRTD_REQ_DMABUF_REGISTER,
+
+    /** Revoke a session-scoped dma-buf registration. */
+    VRTD_REQ_DMABUF_UNREGISTER,
+
     /* Not an opcode. Bounds a walk over the whole set. */
     VRTD_OPCODE_COUNT,
 };
@@ -145,15 +152,69 @@ enum vrtd_ret {
     VRTD_RET_AUTH_ERROR, ///< User does not have permission to execute request.
     VRTD_RET_BUSY, ///< Requested resource is busy.
     VRTD_RET_SHELL_LOCKED, ///< Device is JTAG-booted and will not be auto-reset for shell switching.
+    VRTD_RET_UNSUPPORTED, ///< Requested operation is unsupported.
+    VRTD_RET_STALE_REGISTRATION_TOKEN, ///< Registration token is stale or belongs to another session.
+    VRTD_RET_QUOTA_EXCEEDED, ///< Session dma-buf registration quota exceeded.
 
     /* Highest code the server may send, so a client-local code added below
      * cannot be mistaken for one.  A new server code has to extend this run
      * rather than be appended after it, or the client will reject every reply
      * carrying it.  Aliases the last such code, so no value shifts. */
-    VRTD_RET_WIRE_MAX = VRTD_RET_SHELL_LOCKED,
+    VRTD_RET_WIRE_MAX = VRTD_RET_QUOTA_EXCEEDED,
 
     VRTD_RET_RESPONSE_MISMATCH, ///< A reply answered an earlier request, so the connection was shut down. This code will not be returned on the wire.
 };
+
+struct vrtd_dmabuf_registration_token {
+    uint32_t handle;
+    /** Reserved for future compatible extensions.  Must be zero. */
+    uint32_t reserved;
+    /** Distinguishes reused handle slots from earlier registrations. */
+    uint64_t generation;
+} __attribute__((packed));
+
+struct vrtd_req_dmabuf_register {
+    uint32_t flags;
+    uint32_t dev_number;
+    uint64_t offset;
+    uint64_t length;
+    uint64_t reserved[2];
+} __attribute__((packed));
+
+struct vrtd_resp_dmabuf_register {
+    struct vrtd_dmabuf_registration_token registration_token;
+    uint64_t length;
+    uint64_t exported_size;
+    uint32_t peer2peer;
+    uint32_t transfer_hint;
+} __attribute__((packed));
+
+struct vrtd_req_dmabuf_unregister {
+    uint32_t flags;
+    struct vrtd_dmabuf_registration_token registration_token;
+    uint32_t reserved[3];
+} __attribute__((packed));
+
+struct vrtd_resp_dmabuf_unregister {
+    uint8_t zero;
+} __attribute__((packed));
+
+/*
+ * These messages are packed and built from fixed width types, so their total
+ * size changes whenever a field is added, removed or resized, and field offsets
+ * follow from declaration order. Asserting the sizes therefore catches the
+ * change that matters, without a second copy of the layout to keep in step.
+ */
+static_assert(sizeof(struct vrtd_dmabuf_registration_token) == 16,
+              "dma-buf registration token wire size");
+static_assert(sizeof(struct vrtd_req_dmabuf_register) == 40,
+              "dma-buf register request wire size");
+static_assert(sizeof(struct vrtd_resp_dmabuf_register) == 40,
+              "dma-buf register response wire size");
+static_assert(sizeof(struct vrtd_req_dmabuf_unregister) == 32,
+              "dma-buf unregister request wire size");
+static_assert(sizeof(struct vrtd_resp_dmabuf_unregister) == 1,
+              "dma-buf unregister response wire size");
 
 /**
  * @brief Allocation types for buffer requests.
