@@ -47,7 +47,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstdlib>
-#include <iostream>
 #include <utility>
 #include <string>
 
@@ -201,12 +200,6 @@ Device Session::getDeviceByBdf(std::string_view bdf) const {
     // Strip function digit (.F)
     auto dot = bdf_str.rfind('.');
     if (dot != std::string::npos) {
-        std::cerr << "Warning: BDF '" << bdf
-                  << "' contains a PF function number; "
-                  << "stripping " << bdf_str.substr(dot)
-                  << " — use board address (e.g. "
-                  << bdf_str.substr(0, dot) << ") instead"
-                  << std::endl;
         bdf_str = bdf_str.substr(0, dot);
     }
 
