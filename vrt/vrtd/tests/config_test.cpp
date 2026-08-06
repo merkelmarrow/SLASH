@@ -95,6 +95,7 @@ TEST(RoleMergeTest, MergeDevicePolicies) {
     ASSERT_EQ(role_merge_new(&src, "src"), 0);
 
     struct device_policy *dp = make_device_policy("0000:03:00", true, false, true, false, false, false, false, false);
+    dp->dmabuf = true;
     struct device_policy *src_ptr = dp;
     ASSERT_EQ(device_policy_ptr_array_push_move(&src->device_policies, &src_ptr), 0);
 
@@ -105,6 +106,7 @@ TEST(RoleMergeTest, MergeDevicePolicies) {
     EXPECT_TRUE(dst->device_policies.d[0]->bar);
     EXPECT_FALSE(dst->device_policies.d[0]->qdma);
     EXPECT_TRUE(dst->device_policies.d[0]->buffer);
+    EXPECT_TRUE(dst->device_policies.d[0]->dmabuf);
 
     cleanup_role(src);
     cleanup_role(dst);

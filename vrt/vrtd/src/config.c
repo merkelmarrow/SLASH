@@ -336,6 +336,7 @@ int role_merge_add_role(struct role *dst, const struct role *src)
         dst_dp->bar          = dst_dp->bar          || src_dp->bar;
         dst_dp->qdma         = dst_dp->qdma         || src_dp->qdma;
         dst_dp->buffer       = dst_dp->buffer       || src_dp->buffer;
+        dst_dp->dmabuf       = dst_dp->dmabuf       || src_dp->dmabuf;
         dst_dp->design_write = dst_dp->design_write || src_dp->design_write;
         dst_dp->cfgmem_program = dst_dp->cfgmem_program || src_dp->cfgmem_program;
         dst_dp->clock        = dst_dp->clock        || src_dp->clock;
@@ -748,7 +749,7 @@ static int role_find_and_add_value(struct config *config, const char *objname, c
  * device selector).  Supported keys:
  *   - "query-devices":"yes" | "no"  -- controls device enumeration / info queries.
  *
- * All other permissions (bar-access, qdma, buffer, design-write,
+ * All other permissions (bar-access, qdma, buffer, dmabuf, design-write,
  * cfgmem-program, clock, pcie-hotplug) must be specified in device-scoped sections
  * @c [role:\<name\>:\<bdf\>].
  *
@@ -1012,6 +1013,7 @@ static int role_device_find_and_add_value(
  *   - "bar-access":    "full"       -- grants BAR mmap access.
  *   - "qdma":          "yes" | "no" -- controls QDMA queue pair operations.
  *   - "buffer":        "yes" | "no" -- controls DMA buffer operations.
+ *   - "dmabuf":        "yes" | "no" controls external dma-buf import.
  *   - "design-write":  "yes" | "no" -- controls FPGA bitstream programming.
  *   - "cfgmem-program": "yes" | "no" -- controls AMI cfgmem programming and reset.
  *   - "clock":         "yes" | "no" -- controls clock get/set operations.
@@ -1053,6 +1055,17 @@ static int device_policy_add_value(struct device_policy *dp, const char *name, c
             return 0;
         } else {
             LOG(LOG_ERR, "Invalid value for device buffer: '%s'", value);
+            return -1;
+        }
+    } else if (strcmp(name, "dmabuf") == 0) {
+        if (strcmp(value, "yes") == 0) {
+            dp->dmabuf = true;
+            return 0;
+        } else if (strcmp(value, "no") == 0) {
+            dp->dmabuf = false;
+            return 0;
+        } else {
+            LOG(LOG_ERR, "Invalid value for device dmabuf: '%s'", value);
             return -1;
         }
     } else if (strcmp(name, "design-write") == 0) {
