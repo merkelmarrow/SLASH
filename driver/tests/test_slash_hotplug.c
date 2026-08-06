@@ -576,6 +576,70 @@ TEST_F(hotplug, remove_pf1_with_live_qpair_cleans_up)
 	EXPECT_EQ(0, close(qdma_fd));
 }
 
+TEST_F(hotplug, remove_pf1_with_completed_buffer_vma)
+{
+	struct slash_qdma_buf_create create;
+	struct slash_qdma_transfer transfer;
+	uint32_t qid = 0;
+	int qdma_fd;
+	int io_fd;
+	int buf_fd;
+	void *map;
+
+	if (getenv("SLASH_TEST_DESTRUCTIVE") == NULL)
+		SKIP(return, "remove PF1 with a completed DMA buffer. "
+		     "set SLASH_TEST_DESTRUCTIVE=1 to run");
+
+	qdma_fd = open(self->accels[0].qdma_identity.devpath, O_RDWR);
+	ASSERT_GE(qdma_fd, 0);
+	ASSERT_EQ(0, slash_qpair_add(qdma_fd, 0, 0x3, &qid));
+	ASSERT_EQ(0, slash_qpair_op(qdma_fd, qid,
+				    SLASH_QDMA_QUEUE_OP_START));
+	io_fd = slash_qpair_get_fd(qdma_fd, qid, O_CLOEXEC);
+	ASSERT_GE(io_fd, 0);
+	memset(&create, 0, sizeof(create));
+	create.size = sizeof(create);
+	create.flags = O_CLOEXEC;
+	create.length = 4096;
+	buf_fd = ioctl(qdma_fd, SLASH_QDMA_IOCTL_BUF_CREATE, &create);
+	ASSERT_GE(buf_fd, 0);
+	map = mmap(NULL, create.length, PROT_READ | PROT_WRITE,
+		   MAP_SHARED, buf_fd, 0);
+	ASSERT_NE(MAP_FAILED, map);
+	memset(map, 0x5a, create.length);
+
+	memset(&transfer, 0, sizeof(transfer));
+	transfer.size = sizeof(transfer);
+	transfer.count = 1;
+	transfer.xfers[0].direction = SLASH_QDMA_XFER_H2C;
+	transfer.xfers[0].buf_fd = buf_fd;
+	transfer.xfers[0].dev_addr = SLASH_TEST_HBM_BASE;
+	transfer.xfers[0].length = create.length;
+	ASSERT_EQ((long)create.length,
+		  ioctl(io_fd, SLASH_QDMA_QPAIR_IOCTL_TRANSFER, &transfer));
+
+	memset(map, 0, create.length);
+	transfer.xfers[0].direction = SLASH_QDMA_XFER_C2H;
+	ASSERT_EQ((long)create.length,
+		  ioctl(io_fd, SLASH_QDMA_QPAIR_IOCTL_TRANSFER, &transfer));
+	EXPECT_EQ(0x5a, ((volatile unsigned char *)map)[0]);
+
+	ASSERT_EQ(0, hp_ioctl_bdf(self->hp_fd, SLASH_HOTPLUG_IOCTL_REMOVE,
+				  self->accels[0].pf1_bdf));
+	EXPECT_EQ(0, poll_slash_absent(self->accels[0].qdma_identity.sysfs_name,
+				       NODE_RECOVERY_TIMEOUT_S));
+	EXPECT_EQ(0x5a, ((volatile unsigned char *)map)[0]);
+
+	munmap(map, create.length);
+	close(buf_fd);
+	close(io_fd);
+	close(qdma_fd);
+
+	ASSERT_EQ(0, ioctl(self->hp_fd, SLASH_HOTPLUG_IOCTL_RESCAN));
+	EXPECT_EQ(0, poll_accelerators_present(self->accels, self->n_accels,
+					       NODE_RECOVERY_TIMEOUT_S));
+}
+
 TEST_F(hotplug, hotplug_atomic_pf2)
 {
 	/*
