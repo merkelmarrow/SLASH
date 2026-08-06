@@ -3645,8 +3645,9 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
  * @cmd:         The io_uring command being served.
  * @xrs:         Per-sub-transfer requests (buffer refs held until completion).
  * @count:       Number of sub-transfers.
- * @outstanding: Sub-transfers not yet completed; the one that drops it to 0
- *               schedules the completion task-work.
+ * @outstanding: Sub-transfers not yet completed plus one submission sentinel.
+ *               The sentinel prevents inline callbacks from scheduling task
+ *               work before the submission loop exits.
  *
  * Heap-allocated for the lifetime of an asynchronous transfer; a pointer to it
  * is stashed in cmd->pdu so the completion task-work can recover it.
@@ -3768,7 +3769,7 @@ static int slash_qdma_qpair_uring_cmd(struct io_uring_cmd *cmd,
 
     uc->cmd = cmd;
     uc->count = count;
-    atomic_set(&uc->outstanding, count);
+    atomic_set(&uc->outstanding, count + 1);
 
     /* Validate and prepare every sub-transfer before queueing any of them. */
     for (i = 0; i < count; i++) {
@@ -3812,6 +3813,7 @@ static int slash_qdma_qpair_uring_cmd(struct io_uring_cmd *cmd,
         slash_qdma_xfer_submit(qdma_dev, &uc->xrs[i]);
 
     up_read(&qdma_dev->submit_lock);
+    slash_qdma_uring_schedule_completion(uc);
     return -EIOCBQUEUED;
 }
 #endif /* SLASH_HAVE_URING_CMD */
