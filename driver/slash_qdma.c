@@ -415,6 +415,13 @@ struct slash_qdma_qpair_entry {
  *                      structure is freed when the last ref drops.
  * @lock:               Serialises ioctl paths and protects @qpairs,
  *                      @buffers, @hw_shutdown, and @have_qdma_handle.
+ *                      Held only for work that runs to completion on its own:
+ *                      never across an imported dma-buf's dma_resv, and never
+ *                      across a wait for a fence or a transfer.  Ordering it
+ *                      against dma_resv was not enough, because one edge of
+ *                      the cycle that allowed was a wait for a dma_fence
+ *                      rather than a lock acquisition, and lockdep does not
+ *                      see those.
  * @submit_lock:        Serialises preparation, submission, and queue lifecycle
  *                      entry against device teardown.
  * @xfer_wq:            Wakes teardown after transfer cleanup completes.
