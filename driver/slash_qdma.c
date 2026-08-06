@@ -631,6 +631,11 @@ struct slash_qdma_qpair_file_ctx {
  *              dma_addr filled in once at creation so transfers submit with
  *              req->dma_mapped = 1.
  * @dma_mapped: True once @sgl entries have been DMA-mapped.
+ * @dma_mapped_nr: Number of successfully mapped entries.
+ * @cpu_sync_done: True after the initial transition to CPU ownership.
+ * @dma_owners:  Per-page active transfer counts, protected by the device lock.
+ *               Counted rather than flagged because one batch may name the same
+ *               buffer twice with overlapping ranges.
  * @device_node: Link in the owning device's live-buffer list.
  *
  * All expensive setup (page allocation, SGL construction, DMA mapping) happens
@@ -646,6 +651,9 @@ struct slash_qdma_buf {
     struct page **pages;
     struct qdma_sw_sg *sgl;
     bool dma_mapped;
+    unsigned int dma_mapped_nr;
+    bool cpu_sync_done;
+    u32 *dma_owners;
     struct list_head device_node;
 };
 
@@ -2319,8 +2327,7 @@ static int slash_qdma_ioctl_qpair_op_apply(struct slash_qdma_dev *qdma_dev,
  * slash_qdma_buf_dma_unmap() - Tear down the cached DMA mapping of a buffer.
  * @buf: Buffer whose SGL entries were DMA-mapped.
  *
- * Unmaps every SGL entry that carries a non-zero dma_addr and clears it.
- * Safe to call on a partially-mapped buffer (used on the create error path).
+ * Unmaps every successfully mapped entry.  Safe on the create error path.
  */
 static void slash_qdma_buf_dma_unmap(struct slash_qdma_buf *buf)
 {
@@ -2330,15 +2337,25 @@ static void slash_qdma_buf_dma_unmap(struct slash_qdma_buf *buf)
     if (!buf->sgl || !buf->dma_mapped)
         return;
 
-    for (i = 0; i < buf->pages_nr; i++) {
+    /*
+     * Hand pages the device is not using back to the CPU before unmapping.
+     * A no-op on a coherent host, but if the device is removed while
+     * userspace still has the buffer mapped the unmap below would otherwise
+     * invalidate its dirty cache lines instead of writing them back.  Pages
+     * with an owner are synced by their own transfer on completion.
+     */
+    for (i = 0; i < buf->dma_mapped_nr; i++) {
         struct qdma_sw_sg *sg = &buf->sgl[i];
 
-        if (sg->dma_addr) {
-            dma_unmap_page(dev, sg->dma_addr, sg->len, DMA_BIDIRECTIONAL);
-            sg->dma_addr = 0UL;
-        }
+        if (buf->cpu_sync_done && !buf->dma_owners[i])
+            dma_sync_single_for_device(dev, sg->dma_addr, sg->len,
+                                       DMA_BIDIRECTIONAL);
+        dma_unmap_page(dev, sg->dma_addr, sg->len, DMA_BIDIRECTIONAL);
+        sg->dma_addr = 0UL;
     }
 
+    buf->dma_mapped_nr = 0;
+    buf->cpu_sync_done = false;
     buf->dma_mapped = false;
 }
 
@@ -2348,7 +2365,8 @@ static void slash_qdma_buf_dma_unmap(struct slash_qdma_buf *buf)
  *
  * Maps each page with DMA_BIDIRECTIONAL so the same cached mapping serves both
  * H2C and C2H transfers.  On any failure all previously mapped entries are
- * unmapped before returning.
+ * unmapped.  A completed mapping is synchronised for CPU ownership before
+ * returning.
  *
  * Return: 0 on success, negative errno on failure.
  */
@@ -2370,9 +2388,14 @@ static int slash_qdma_buf_dma_map(struct slash_qdma_buf *buf)
             slash_qdma_buf_dma_unmap(buf);
             return -ENOMEM;
         }
+        buf->dma_mapped_nr++;
     }
 
     buf->dma_mapped = true;
+    for (i = 0; i < buf->pages_nr; i++)
+        dma_sync_single_for_cpu(dev, buf->sgl[i].dma_addr, buf->sgl[i].len,
+                                DMA_BIDIRECTIONAL);
+    buf->cpu_sync_done = true;
     return 0;
 }
 
@@ -2399,6 +2422,8 @@ static void slash_qdma_buf_free_pages(struct slash_qdma_buf *buf)
     buf->pages = NULL;
     kvfree(buf->sgl);
     buf->sgl = NULL;
+    kvfree(buf->dma_owners);
+    buf->dma_owners = NULL;
     buf->pages_nr = 0;
 }
 
@@ -2435,6 +2460,11 @@ static int slash_qdma_buf_alloc(struct slash_qdma_buf *buf)
         buf->pages = NULL;
         return -ENOMEM;
     }
+    buf->dma_owners = kvcalloc(entries, sizeof(*buf->dma_owners), GFP_KERNEL);
+    if (!buf->dma_owners) {
+        rv = -ENOMEM;
+        goto err_free;
+    }
 
     for (i = 0; i < entries; i++) {
         struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
@@ -2465,21 +2495,17 @@ err_free:
 }
 
 /**
- * slash_qdma_buf_sync_sgl_for_device() - Hand a transfer slice to the device.
+ * slash_qdma_buf_sync_sgl_for_device() - Hand an SGL span to the device.
  * @buf:       Buffer being transferred.
  * @sgl:       Per-transfer SGL slice.
  * @n_entries: Number of SGL entries in @sgl.
- * @dir:       DMA direction (DMA_TO_DEVICE for H2C, DMA_FROM_DEVICE for C2H).
  *
- * Synchronises CPU-written data out to the device (and/or invalidates CPU
- * caches) for exactly the SGL spans a sub-transfer touches.  On
- * cache-coherent hosts these are no-ops; on others they bound coherency to
- * the transfer.
+ * Synchronises CPU-written data out to the device and invalidates stale CPU
+ * cache state for the supplied span.
  */
 static void slash_qdma_buf_sync_sgl_for_device(struct slash_qdma_buf *buf,
                                                const struct qdma_sw_sg *sgl,
-                                               u64 n_entries,
-                                               enum dma_data_direction dir)
+                                               u64 n_entries)
 {
     struct device *dev = &buf->qdma_dev->pdev->dev;
     u64 i;
@@ -2487,24 +2513,22 @@ static void slash_qdma_buf_sync_sgl_for_device(struct slash_qdma_buf *buf,
     for (i = 0; i < n_entries; i++) {
         const struct qdma_sw_sg *sg = &sgl[i];
 
-        dma_sync_single_for_device(dev, sg->dma_addr, sg->len, dir);
+        dma_sync_single_for_device(dev, sg->dma_addr, sg->len,
+                                   DMA_BIDIRECTIONAL);
     }
 }
 
 /**
- * slash_qdma_buf_sync_sgl_for_cpu() - Reclaim a transfer slice for the CPU.
+ * slash_qdma_buf_sync_sgl_for_cpu() - Reclaim an SGL span for the CPU.
  * @buf:       Buffer being transferred.
  * @sgl:       Per-transfer SGL slice.
  * @n_entries: Number of SGL entries in @sgl.
- * @dir:       DMA direction (DMA_FROM_DEVICE for a completed C2H read).
  *
- * Makes device-written data visible to the CPU for exactly the pages a C2H
- * sub-transfer touched.  Called after the transfer completes.
+ * Returns device-owned data to CPU ownership after transfers complete.
  */
 static void slash_qdma_buf_sync_sgl_for_cpu(struct slash_qdma_buf *buf,
                                             const struct qdma_sw_sg *sgl,
-                                            u64 n_entries,
-                                            enum dma_data_direction dir)
+                                            u64 n_entries)
 {
     struct device *dev = &buf->qdma_dev->pdev->dev;
     u64 i;
@@ -2512,7 +2536,8 @@ static void slash_qdma_buf_sync_sgl_for_cpu(struct slash_qdma_buf *buf,
     for (i = 0; i < n_entries; i++) {
         const struct qdma_sw_sg *sg = &sgl[i];
 
-        dma_sync_single_for_cpu(dev, sg->dma_addr, sg->len, dir);
+        dma_sync_single_for_cpu(dev, sg->dma_addr, sg->len,
+                                DMA_BIDIRECTIONAL);
     }
 }
 
@@ -2807,9 +2832,6 @@ static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
  * @start_entry:    First page index of the buffer slice being transferred.
  * @n_entries:      Number of pages in the slice (for the DMA sync).
  * @xfer_sgl:       Optional per-transfer SGL copy with a clipped final entry.
- * @dma_dir:        DMA direction for the streaming sync calls.
- * @is_c2h:         True for a C2H (device-to-host) sub-transfer, so the slice
- *                  is synced back for the CPU after completion.
  * @bytes_done:     Bytes transferred, filled on completion.
  * @err:            Negative errno if the sub-transfer failed, else 0.
  * @async_inflight: True once queued asynchronously and awaiting fp_done.
@@ -2826,8 +2848,6 @@ struct slash_qdma_xfer_req {
     u64 start_entry;
     u64 n_entries;
     struct qdma_sw_sg *xfer_sgl;
-    enum dma_data_direction dma_dir;
-    bool is_c2h;
     unsigned int bytes_done;
     int err;
     bool async_inflight;
@@ -2890,21 +2910,19 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     bool write;
     u32 dir_bit;
     enum queue_type_t qtype;
-    enum dma_data_direction dma_dir;
-    u64 start_entry, n_entries;
+    u64 start_entry, n_entries, i;
+    int rv = 0;
 
     switch (desc->direction) {
     case SLASH_QDMA_XFER_H2C:
         write = true;
         dir_bit = SLASH_QDMA_DIR_H2C;
         qtype = Q_H2C;
-        dma_dir = DMA_TO_DEVICE;
         break;
     case SLASH_QDMA_XFER_C2H:
         write = false;
         dir_bit = SLASH_QDMA_DIR_C2H;
         qtype = Q_C2H;
-        dma_dir = DMA_FROM_DEVICE;
         break;
     default:
         return -EINVAL;
@@ -2954,6 +2972,7 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     }
 
     /* Check device liveness and resolve the queue handle for the direction. */
+    memset(&xr->qreq, 0, sizeof(xr->qreq));
     mutex_lock(&qdma_dev->lock);
     if (qdma_dev->hw_shutdown || !qdma_dev->have_qdma_handle) {
         mutex_unlock(&qdma_dev->lock);
@@ -2967,8 +2986,15 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
         return -ENODEV;
     }
     qhndl = entry->qhndl[qtype];
+    xr->buf = buf;
     mutex_unlock(&qdma_dev->lock);
 
+    /* The device lock protects dma_mapped, sgl and dma_owners. */
+    mutex_lock(&qdma_dev->lock);
+    if (!buf->dma_mapped) {
+        rv = -ENODEV;
+        goto out_unlock;
+    }
     /*
      * Full-page transfers can point directly into the cached buffer SGL.
      * Exact-length transfers with a partial final page need a per-transfer
@@ -2978,14 +3004,11 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     if ((desc->length % buf->granule) == 0) {
         sgl = &buf->sgl[start_entry];
     } else {
-        u64 i;
-        u64 tail = desc->length % buf->granule;
-
         xr->xfer_sgl = kvmalloc_array(n_entries, sizeof(*xr->xfer_sgl),
                                       GFP_KERNEL);
         if (!xr->xfer_sgl) {
-            slash_qdma_buf_put(buf);
-            return -ENOMEM;
+            rv = -ENOMEM;
+            goto out_unlock;
         }
 
         for (i = 0; i < n_entries; i++) {
@@ -2993,18 +3016,32 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
             xr->xfer_sgl[i].next =
                 (i + 1 < n_entries) ? &xr->xfer_sgl[i + 1] : NULL;
         }
-        xr->xfer_sgl[n_entries - 1].len = tail;
+        xr->xfer_sgl[n_entries - 1].len = desc->length % buf->granule;
         sgl = xr->xfer_sgl;
     }
-
     /*
-     * Build the request from a cached or clipped SGL slice.  dma_mapped = 1
-     * tells libqdma the SGL is already DMA-mapped (dma_addr filled at buffer
-     * creation), so it skips the per-request map/unmap entirely.
+     * dma_mapped = 1 tells libqdma the SGL is already DMA-mapped (dma_addr
+     * filled at buffer creation), so it skips the per-request map/unmap.
      */
-    memset(&xr->qreq, 0, sizeof(xr->qreq));
-    xr->qreq.sgcnt = (unsigned int)n_entries;
     xr->qreq.sgl = sgl;
+    xr->qreq.sgcnt = (unsigned int)n_entries;
+    xr->start_entry = start_entry;
+    xr->n_entries = n_entries;
+    for (i = 0; i < n_entries; i++) {
+        u64 index = start_entry + i;
+
+        if (buf->dma_owners[index]++ == 0)
+            slash_qdma_buf_sync_sgl_for_device(buf, &buf->sgl[index], 1);
+    }
+
+out_unlock:
+    mutex_unlock(&qdma_dev->lock);
+    if (rv) {
+        xr->buf = NULL;
+        slash_qdma_buf_put(buf);
+        return rv;
+    }
+
     xr->qreq.write = write ? 1 : 0;
     xr->qreq.dma_mapped = 1;
     xr->qreq.udd_len = 0;
@@ -3014,22 +3051,10 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     xr->qreq.fp_done = NULL;
     xr->qreq.h2c_eot = 1;
 
-    xr->buf = buf;
     xr->qhndl = qhndl;
-    xr->start_entry = start_entry;
-    xr->n_entries = n_entries;
-    xr->dma_dir = dma_dir;
-    xr->is_c2h = !write;
     xr->bytes_done = 0;
     xr->err = 0;
     xr->async_inflight = false;
-
-    /*
-     * Hand the touched bytes to the device.  The mapping is persistent
-     * (dma_mapped = 1); only this transfer's SGL spans are synced, so
-     * coherency cost scales with the transfer, not the whole buffer.
-     */
-    slash_qdma_buf_sync_sgl_for_device(buf, xr->qreq.sgl, n_entries, dma_dir);
     return 0;
 }
 
@@ -3037,31 +3062,33 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
  * slash_qdma_xfer_cleanup() - Drop resources held by a prepared sub-transfer.
  * @xr: Prepared transfer request.
  *
- * Releases the optional clipped SGL and the buffer reference taken in prep.
- * It is safe for prepared-but-unsubmitted error paths.
+ * Gives up this transfer's share of every page it owned, syncs back the pages
+ * no other transfer is still using, and releases the optional clipped SGL and
+ * the buffer reference taken in prep.  It is safe for prepared-but-unsubmitted
+ * error paths.
  */
 static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
 {
+    struct slash_qdma_buf *buf = xr->buf;
+    u64 i;
+
+    if (!buf)
+        return;
+
+    mutex_lock(&buf->qdma_dev->lock);
+    for (i = 0; i < xr->n_entries; i++) {
+        u64 index = xr->start_entry + i;
+
+        if (WARN_ON_ONCE(!buf->dma_owners[index]))
+            continue;
+        if (--buf->dma_owners[index] == 0 && buf->dma_mapped)
+            slash_qdma_buf_sync_sgl_for_cpu(buf, &buf->sgl[index], 1);
+    }
+    mutex_unlock(&buf->qdma_dev->lock);
     kvfree(xr->xfer_sgl);
     xr->xfer_sgl = NULL;
-    if (xr->buf)
-        slash_qdma_buf_put(xr->buf);
+    slash_qdma_buf_put(buf);
     xr->buf = NULL;
-}
-
-/**
- * slash_qdma_xfer_finish() - Post-completion DMA sync + buffer ref drop.
- * @xr: A prepared (and now completed) sub-transfer request.
- *
- * For a C2H sub-transfer that moved data, makes the device-written pages
- * visible to the CPU before releasing the buffer reference taken in prep.
- */
-static void slash_qdma_xfer_finish(struct slash_qdma_xfer_req *xr)
-{
-    if (xr->is_c2h && xr->bytes_done)
-        slash_qdma_buf_sync_sgl_for_cpu(xr->buf, xr->qreq.sgl,
-                                        xr->qreq.sgcnt, xr->dma_dir);
-    slash_qdma_xfer_cleanup(xr);
 }
 
 /**
@@ -3178,7 +3205,7 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
         if (xrs[i].err && !first_err)
             first_err = xrs[i].err;
         total += xrs[i].bytes_done;
-        slash_qdma_xfer_finish(&xrs[i]);
+        slash_qdma_xfer_cleanup(&xrs[i]);
     }
 
     kfree(xrs);
@@ -3234,7 +3261,7 @@ static void slash_qdma_uring_cmd_complete(struct io_uring_cmd *cmd,
     ret = err ? err : atomic_long_read(&uc->total_bytes);
 
     for (i = 0; i < uc->count; i++)
-        slash_qdma_xfer_finish(&uc->xrs[i]);
+        slash_qdma_xfer_cleanup(&uc->xrs[i]);
 
     io_uring_cmd_done(cmd, ret, 0, issue_flags);
     kfree(uc);
