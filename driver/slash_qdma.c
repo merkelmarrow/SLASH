@@ -3646,8 +3646,14 @@ static int slash_qdma_imported_xfer_prep(
     if (rv)
         goto err_fence;
     /*
-     * The exporter needs the reservation to move or free the buffer, so unlock
-     * to wait, and require the reservation to be idle again on the way back.
+     * The mapping and the fence have to be established under one unbroken
+     * hold of the reservation, because until the fence is there nothing stops
+     * the exporter moving the buffer and stranding the addresses just read.
+     * Waiting is the opposite: the exporter needs the reservation to move or
+     * free the buffer, and this wait runs long enough that holding it across
+     * one would let a dma-buf client stall work unrelated to it.  So unlock to
+     * wait, and require the reservation to be idle again on the way back,
+     * since anything published while we were away has to be waited for too.
      */
     for (;;) {
         if (slash_dma_resv_is_idle(resv)) {
