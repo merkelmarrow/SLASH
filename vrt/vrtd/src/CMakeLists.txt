@@ -26,6 +26,7 @@ add_library(vrtd_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/auth.c
   ${CMAKE_CURRENT_SOURCE_DIR}/buffer.c
   ${CMAKE_CURRENT_SOURCE_DIR}/clock.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/completion.c
   ${CMAKE_CURRENT_SOURCE_DIR}/config.c
   ${CMAKE_CURRENT_SOURCE_DIR}/design_writer.c
   ${CMAKE_CURRENT_SOURCE_DIR}/device.c
