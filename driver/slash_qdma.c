@@ -2905,6 +2905,18 @@ static int slash_qdma_buf_mmap(struct file *file, struct vm_area_struct *vma)
      */
     slash_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 
+    /*
+     * Take the device lock for the shutdown check alone and drop it before
+     * mapping.  This is the one path that would otherwise hold it under
+     * mmap_lock.  Losing the race with removal is harmless: the caller ends
+     * up with the mapping a caller who won it would have kept.
+     */
+    mutex_lock(&buf->qdma_dev->lock);
+    rv = buf->qdma_dev->hw_shutdown ? -ENODEV : 0;
+    mutex_unlock(&buf->qdma_dev->lock);
+    if (rv)
+        return rv;
+
     rv = vm_map_pages_zero(vma, buf->pages, buf->pages_nr);
     if (rv)
         return rv;
