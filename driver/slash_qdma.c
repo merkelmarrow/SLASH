@@ -65,6 +65,7 @@
 #include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/pci.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -276,6 +277,10 @@ struct slash_qdma_qpair_entry {
  *                      structure is freed when the last ref drops.
  * @lock:               Serialises ioctl paths and protects @qpairs,
  *                      @buffers, @hw_shutdown, and @have_qdma_handle.
+ * @submit_lock:        Serialises preparation, submission, and queue lifecycle
+ *                      entry against device teardown.
+ * @xfer_wq:            Wakes teardown after transfer cleanup completes.
+ * @active_xfers:       Prepared transfers not yet cleaned up.
  * @qpairs:             XArray mapping qpair IDs (u32) to
  *                      &struct slash_qdma_qpair_entry pointers.  Using an
  *                      xarray gives us O(1) lookup, thread-safe auto-ID
@@ -305,6 +310,9 @@ struct slash_qdma_dev {
     int slot;
     struct kref ref;
     struct mutex lock;
+    struct rw_semaphore submit_lock;
+    wait_queue_head_t xfer_wq;
+    atomic_t active_xfers;
     struct xarray qpairs;
     struct list_head buffers;
 
@@ -1274,6 +1282,9 @@ static int slash_qdma_create_qdma_device(struct pci_dev *pdev, struct slash_qdma
     device->slot = -1;
     kref_init(&device->ref);
     mutex_init(&device->lock);
+    init_rwsem(&device->submit_lock);
+    init_waitqueue_head(&device->xfer_wq);
+    atomic_set(&device->active_xfers, 0);
     xa_init_flags(&device->qpairs, XA_FLAGS_ALLOC);
     INIT_LIST_HEAD(&device->buffers);
     device->hw_shutdown = false;
@@ -1349,7 +1360,7 @@ static void slash_qdma_destroy_qdma_device(struct slash_qdma_dev *device)
         device->have_board_slot = false;
     }
 
-    mutex_lock(&device->lock);
+    down_write(&device->submit_lock);
 
     {
         /*
@@ -1371,6 +1382,13 @@ static void slash_qdma_destroy_qdma_device(struct slash_qdma_dev *device)
 
                 slash_qdma_ioctl_qpair_rm_q(device, entry, qtype);
             }
+        }
+
+        up_write(&device->submit_lock);
+        wait_event(device->xfer_wq, !atomic_read(&device->active_xfers));
+
+        mutex_lock(&device->lock);
+        xa_for_each(&device->qpairs, index, entry) {
             xa_erase(&device->qpairs, index);
             slash_qdma_qpair_put(entry);
         }
@@ -2155,13 +2173,16 @@ static int slash_qdma_ioctl_qpair_op_w(struct slash_qdma_dev *qdma_dev,
     if (req.op > SLASH_QDMA_QUEUE_OP_DEL)
         return -EINVAL;
 
+    down_read(&qdma_dev->submit_lock);
     mutex_lock(&qdma_dev->lock);
     if (qdma_dev->hw_shutdown || !qdma_dev->have_qdma_handle) {
         mutex_unlock(&qdma_dev->lock);
+        up_read(&qdma_dev->submit_lock);
         return -ENODEV;
     }
     ret = slash_qdma_ioctl_qpair_op(qdma_dev, &req);
     mutex_unlock(&qdma_dev->lock);
+    up_read(&qdma_dev->submit_lock);
 
     if (ret)
         return ret;
@@ -2828,6 +2849,7 @@ static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
  * @qreq:           libqdma request (built by slash_qdma_xfer_prep()).
  * @done:           Completion signalled by @qreq.fp_done for async submissions.
  * @buf:            Kernel buffer the transfer references (one ref held).
+ * @device_active:  Whether device teardown must wait for backing cleanup.
  * @qhndl:          Resolved libqdma queue handle for the direction/qpair.
  * @start_entry:    First page index of the buffer slice being transferred.
  * @n_entries:      Number of pages in the slice (for the DMA sync).
@@ -2844,6 +2866,7 @@ struct slash_qdma_xfer_req {
     struct qdma_request qreq;
     struct completion done;
     struct slash_qdma_buf *buf;
+    bool device_active;
     unsigned long qhndl;
     u64 start_entry;
     u64 n_entries;
@@ -2987,6 +3010,14 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     }
     qhndl = entry->qhndl[qtype];
     xr->buf = buf;
+    xr->device_active = true;
+    /*
+     * Counted under the device lock alongside the shutdown check, so device
+     * teardown either observes this transfer and waits for its cleanup or has
+     * already set hw_shutdown and rejected it above. That is what keeps the
+     * backing alive across the unlocked preparation below.
+     */
+    atomic_inc(&qdma_dev->active_xfers);
     mutex_unlock(&qdma_dev->lock);
 
     /* The device lock protects dma_mapped, sgl and dma_owners. */
@@ -3037,6 +3068,9 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
 out_unlock:
     mutex_unlock(&qdma_dev->lock);
     if (rv) {
+        if (atomic_dec_and_test(&qdma_dev->active_xfers))
+            wake_up_all(&qdma_dev->xfer_wq);
+        xr->device_active = false;
         xr->buf = NULL;
         slash_qdma_buf_put(buf);
         return rv;
@@ -3070,10 +3104,12 @@ out_unlock:
 static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
 {
     struct slash_qdma_buf *buf = xr->buf;
+    struct slash_qdma_dev *qdma_dev;
     u64 i;
 
     if (!buf)
         return;
+    qdma_dev = buf->qdma_dev;
 
     mutex_lock(&buf->qdma_dev->lock);
     for (i = 0; i < xr->n_entries; i++) {
@@ -3089,6 +3125,9 @@ static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
     xr->xfer_sgl = NULL;
     slash_qdma_buf_put(buf);
     xr->buf = NULL;
+    if (xr->device_active && atomic_dec_and_test(&qdma_dev->active_xfers))
+        wake_up_all(&qdma_dev->xfer_wq);
+    xr->device_active = false;
 }
 
 /**
@@ -3173,6 +3212,13 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
     last = count - 1;
 
     /*
+     * The read side holds off device teardown for the submissions only.  The
+     * waits below are outside it, so a queue that never completes cannot stop
+     * the device going away.
+     */
+    down_read(&qdma_dev->submit_lock);
+
+    /*
      * Submit all but the last asynchronously so the sub-transfers run on their
      * (distinct) queue pairs in parallel; libqdma calls fp_done on completion.
      */
@@ -3194,6 +3240,8 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
         xrs[last].err = (int)res;
     else
         xrs[last].bytes_done = (unsigned int)res;
+
+    up_read(&qdma_dev->submit_lock);
 
     /* Wait for the async sub-transfers, then aggregate (first error wins). */
     for (i = 0; i < last; i++) {
@@ -3390,6 +3438,8 @@ static int slash_qdma_qpair_uring_cmd(struct io_uring_cmd *cmd,
     /* Stash the context for the completion task-work. */
     memcpy(cmd->pdu, &uc, sizeof(uc));
 
+    down_read(&qdma_dev->submit_lock);
+
     /*
      * Submit all sub-transfers asynchronously.  Completion (success or the
      * inline submit-failure path below) is funnelled through the outstanding
@@ -3408,6 +3458,7 @@ static int slash_qdma_qpair_uring_cmd(struct io_uring_cmd *cmd,
         }
     }
 
+    up_read(&qdma_dev->submit_lock);
     return -EIOCBQUEUED;
 }
 #endif /* SLASH_HAVE_URING_CMD */
