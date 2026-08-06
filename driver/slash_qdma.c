@@ -3083,8 +3083,10 @@ static struct slash_qdma_buf *slash_qdma_buf_from_file(struct file *file)
  * slash_qdma_import_move_notify() - Exporter moved an imported buffer.
  * @attach: The attachment whose backing store has moved.
  *
- * Nothing is cached across transfers: each one maps the attachment afresh, so
- * there is no mapping to invalidate here, only the contract to keep obeying.
+ * Nothing is cached across transfers: each one maps the attachment afresh, and
+ * any transfer already in flight has published a fence that stops the exporter
+ * releasing the old backing before it completes.  So there is no mapping to
+ * invalidate here, only the contract to keep obeying.
  *
  * The hook still has to exist, because dma_buf_dynamic_attach() warns on a
  * NULL move_notify.
@@ -3709,6 +3711,13 @@ static int slash_qdma_imported_xfer_prep(
         take = min_t(u64, remaining, len - skip);
         xr->xfer_sgl[n].dma_addr = sg_dma_address(sg) + skip;
         xr->xfer_sgl[n].len = (unsigned int)take;
+        /*
+         * Peer-to-peer device memory has no struct page, and none is needed:
+         * dma_mapped = 1 stops libqdma calling sgl_map() on these entries, and
+         * imported transfers are memory mapped only, which keeps them away from
+         * the streaming path that dereferences pg to memcpy through it. Adding
+         * streaming support for imported ranges would fault in libqdma here.
+         */
         xr->xfer_sgl[n].pg = NULL;
         xr->xfer_sgl[n].offset = 0;
         if (n)
@@ -3752,7 +3761,8 @@ err_fence:
 /*
  * An imported range is all or nothing instead, because a partial write into an
  * exporter's buffer leaves the untouched remainder holding whatever the
- * exporter had there.  So a short completion becomes -EIO rather than a short
+ * exporter had there, and the fence has already told the exporter the whole
+ * range was written.  So a short completion becomes -EIO rather than a short
  * count.  A -EINVAL that moved the full count is still reported, since only
  * the short case is known to be benign.
  */
@@ -4435,6 +4445,10 @@ static void slash_qdma_uring_xfer_notify(struct slash_qdma_xfer_req *xr)
  * Runs in task context once all sub-transfers have completed: drops the
  * buffer refs, completes the CQE with the total bytes (or first error), and
  * frees the command context.
+ *
+ * The device is not referenced from here. Each sub-transfer holds a buffer
+ * ref, and the qpair file that issued the command holds the device, so both
+ * outlive this task work.
  */
 static void slash_qdma_uring_cmd_complete(struct io_uring_cmd *cmd,
                                           unsigned int issue_flags)

@@ -1,5 +1,25 @@
 # SLASH kernel module
 
+## Kernel requirements
+
+Building needs the matching kernel headers (`linux-headers-$(uname -r)` on
+Debian and Ubuntu, `kernel-devel` on RHEL and Rocky). Version differences in
+the kernel APIs the module uses are handled by the compile-time probes in
+`driver/kcompat/`, so no version check is needed at build time.
+
+Importing a dma-buf through `SLASH_QDMA_IOC_BUF_IMPORT` has two further
+requirements:
+
+- Kernel v5.15 or newer, for the reservation fence API the transfer path
+  publishes into. Both the v5.19 and the earlier form are supported.
+- An exporter offering dynamic attachment, that is one with `pin` and `unpin`
+  in its `dma_buf_ops`. `amdgpu` qualifies; exporters that only support a
+  pinned attachment are refused with `-EOPNOTSUPP`.
+
+Whether the exporter then places the buffer in device memory rather than system
+memory is its own decision, and for `amdgpu` depends on the PCIe topology
+allowing peer-to-peer between the two devices.
+
 ## Module parameters
 
 Exposed under `/sys/module/slash/parameters/` (all writable at runtime; see
