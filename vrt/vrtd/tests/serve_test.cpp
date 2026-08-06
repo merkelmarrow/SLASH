@@ -147,4 +147,46 @@ TEST_F(DeferredWorkFixture, FinishedWritersWithoutDisconnectAreAllFinalized)
     EXPECT_TRUE(second->have_response);
 }
 
+/* The counters are only worth reading if they mean what state.h says. */
+
+TEST_F(DeferredWorkFixture, APassOverNoClientsCountsOnlyItsWakeup)
+{
+    /* With no flash worker the operation is retired on the spot, leaving no
+     * client behind it and no response to prepare. */
+    state_.async_device_op_in_progress = true;
+
+    ASSERT_EQ(runCompletionPass(), 0);
+
+    EXPECT_FALSE(state_.async_device_op_in_progress);
+    EXPECT_EQ(state_.async_work_stats.wakeups, 1u);
+    EXPECT_EQ(state_.async_work_stats.visits, 0u);
+    EXPECT_EQ(state_.async_work_stats.polls, 0u);
+    EXPECT_EQ(state_.async_work_stats.completions, 0u);
+}
+
+TEST_F(DeferredWorkFixture, EachFinishedWriteIsOneVisitOnePollOneCompletion)
+{
+    addFinishedWriter(true);
+    addFinishedWriter(true);
+
+    ASSERT_EQ(runCompletionPass(), 0);
+
+    EXPECT_EQ(state_.async_work_stats.wakeups, 1u);
+    EXPECT_EQ(state_.async_work_stats.visits, 2u);
+    EXPECT_EQ(state_.async_work_stats.polls, 2u);
+    EXPECT_EQ(state_.async_work_stats.completions, 2u);
+}
+
+TEST_F(DeferredWorkFixture, AClientWithNothingOutstandingIsOnlyVisited)
+{
+    struct client* idle = addFinishedWriter(true);
+    idle->pending_design_write = false;
+
+    ASSERT_EQ(runCompletionPass(), 0);
+
+    EXPECT_EQ(state_.async_work_stats.visits, 1u);
+    EXPECT_EQ(state_.async_work_stats.polls, 0u);
+    EXPECT_EQ(state_.async_work_stats.completions, 0u);
+}
+
 } // namespace

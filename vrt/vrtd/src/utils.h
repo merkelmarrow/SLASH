@@ -74,6 +74,7 @@
 #include <ctype.h>
 #include <strings.h>
 #include <sys/types.h>
+#include <time.h>
 
 #include <glob.h>
 #include <systemd/sd-journal.h>
@@ -95,7 +96,12 @@ void vrtd_log_close(void);
 void vrtd_log(int priority, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 
-/** @brief Shorthand for vrtd_log, cast to void to suppress unused-result warnings. */
+/**
+ * @brief Shorthand for vrtd_log, cast to void to suppress unused-result warnings.
+ *
+ * @c LOG_DEBUG does not reach the journal under the shipped unit.  See the
+ * logging section of STYLE.md before using it.
+ */
 #define LOG (void) vrtd_log
 
 /*
@@ -294,6 +300,20 @@ static inline const char *glob_err_to_string(int err)
     default:
         return "unknown glob(3) error";
     }
+}
+
+/**
+ * @brief Reads the monotonic clock.
+ *
+ * @return The current time in nanoseconds.
+ */
+static inline uint64_t monotonic_nsec(void)
+{
+    struct timespec ts = {0};
+
+    (void) clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
 }
 
 /**

@@ -124,12 +124,7 @@ struct flash_worker {
 
 static uint64_t monotonic_msec(void)
 {
-    struct timespec ts = {0};
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-
-    return ((uint64_t)ts.tv_sec * 1000ULL) + ((uint64_t)ts.tv_nsec / 1000000ULL);
+    return monotonic_nsec() / 1000000ULL;
 }
 
 static uint64_t elapsed_msec_since(uint64_t started_msec)

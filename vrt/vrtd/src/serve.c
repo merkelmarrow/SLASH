@@ -109,6 +109,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <systemd/sd-daemon.h>
 #include <systemd/sd-event.h>
 #include <systemd/sd-journal.h>
 #include <sys/epoll.h>
@@ -143,6 +144,8 @@
 #include "ancillary.h"
 #include "vrtd/wire.h"
 
+/** Shortest gap between two deferred work service summaries. */
+#define VRTD_ASYNC_WORK_REPORT_INTERVAL_NSEC (1000ULL * 1000ULL * 1000ULL)
 #define VRTD_CFGMEM_MAX_PARTITION 15
 
 /* ---- Forward declarations ------------------------------------------------ */
@@ -155,8 +158,10 @@ static int client_finalize_pending_design_write(struct client *client);
 static bool any_design_write_active(struct vrtd *state);
 static bool client_request_is_cfgmem_status(struct client *client);
 static void client_deliver_async_device_op_result(struct client *client, uint16_t result);
-static int process_async_device_op_completion(struct vrtd *state);
-static int drain_deferred_requests(struct vrtd *state);
+static int process_async_device_op_completion(struct vrtd *state, uint64_t *visits,
+                                              uint64_t *polls, uint64_t *completions);
+static int drain_deferred_requests(struct vrtd *state, uint64_t *visits,
+                                   uint64_t *completions);
 static uint16_t client_handle_request_get_device_info(
     struct client *client,
     const struct vrtd_req_get_device_info *req_body,
@@ -762,6 +767,78 @@ int on_client_io(sd_event_source *s, int fd, uint32_t revents, void *user)
 /* ---- Deferred work completion ------------------------------------------- */
 
 /**
+ * Folds one invocation into the accounting and summarises the window once it
+ * is old enough.  Summarising per invocation would cost more than the handler
+ * itself at the rates this measures.
+ *
+ * The summary goes to the unit's status line, which is readable as shipped.
+ * The @c LOG_DEBUG copy only reaches a reader outside systemd, where there is
+ * no status line.  See the logging section of STYLE.md.
+ *
+ * @param state         The daemon state.
+ * @param started_nsec  Timestamp taken on entry.
+ * @param visits        Clients this invocation walked past.
+ * @param polls         Pending operations examined by this invocation.
+ * @param completions   Responses prepared by this invocation.
+ */
+static void account_async_work(struct vrtd *state, uint64_t started_nsec,
+                               uint64_t visits, uint64_t polls,
+                               uint64_t completions)
+{
+    struct vrtd_async_work_stats *stats = &state->async_work_stats;
+    uint64_t finished_nsec = monotonic_nsec();
+
+    stats->wakeups++;
+    stats->visits += visits;
+    stats->polls += polls;
+    stats->completions += completions;
+
+    /* Guards the subtraction below rather than any clock we expect to see. */
+    if (finished_nsec < started_nsec) {
+        return;
+    }
+
+    uint64_t elapsed_nsec = finished_nsec - started_nsec;
+    stats->busy_nsec += elapsed_nsec;
+    if (elapsed_nsec > stats->max_nsec) {
+        stats->max_nsec = elapsed_nsec;
+    }
+
+    if (stats->window_start_nsec == 0) {
+        stats->window_start_nsec = started_nsec;
+        return;
+    }
+
+    uint64_t window_nsec = finished_nsec - stats->window_start_nsec;
+    if (window_nsec < VRTD_ASYNC_WORK_REPORT_INTERVAL_NSEC) {
+        return;
+    }
+
+    /* A window in which the handler saw no client at all says nothing, whereas
+     * one that scanned and found nothing pending is worth seeing. */
+    if (stats->completions != 0 || stats->visits != 0) {
+        char summary[256];
+        int len = snprintf(summary, sizeof(summary),
+            "Async work over %llu ms: %llu wakeups, %llu visits, %llu polls, "
+            "%llu completions, %llu us busy, %llu us longest",
+            (unsigned long long)(window_nsec / 1000000ULL),
+            (unsigned long long)stats->wakeups,
+            (unsigned long long)stats->visits,
+            (unsigned long long)stats->polls,
+            (unsigned long long)stats->completions,
+            (unsigned long long)(stats->busy_nsec / 1000ULL),
+            (unsigned long long)(stats->max_nsec / 1000ULL));
+
+        if (len > 0) {
+            (void) sd_notifyf(0, "STATUS=%s", summary);
+            LOG(LOG_DEBUG, "%s", summary);
+        }
+    }
+
+    *stats = (struct vrtd_async_work_stats) { .window_start_nsec = finished_nsec };
+}
+
+/**
  * Completion callback for asynchronous client work.
  *
  * Runs on the event-loop thread once a worker has raised the daemon's
@@ -778,6 +855,10 @@ int on_client_io(sd_event_source *s, int fd, uint32_t revents, void *user)
 int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user)
 {
     struct vrtd *state = user;
+    uint64_t started_nsec;
+    uint64_t visits = 0;
+    uint64_t polls = 0;
+    uint64_t completions = 0;
     int ret;
 
     (void) s;
@@ -788,36 +869,41 @@ int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user
         return -1;
     }
 
+    started_nsec = monotonic_nsec();
+
     completion_signal_drain(state->completions);
 
     /*
      * Async device operations hold the device list exclusively.  While one runs,
-     * poll only for its completion and keep every other client request deferred.
+     * look for its completion and keep every other client request deferred.
      * When it finishes, drain the requests that queued up in the meantime.
-     * (Design-write finalization is skipped here because a design write can
-     * never be in flight alongside an async device operation -- see the busy
-     * checks in the submit helpers.)
      */
     if (state->async_device_op_in_progress) {
-        ret = process_async_device_op_completion(state);
+        ret = process_async_device_op_completion(state, &visits, &polls, &completions);
         PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to process async device op completion");
 
-        if (state->async_device_op_in_progress) {
-            return 0;
+        if (!state->async_device_op_in_progress) {
+            ret = drain_deferred_requests(state, &visits, &completions);
+            PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to drain deferred requests after async device op");
         }
-
-        ret = drain_deferred_requests(state);
-        PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to drain deferred requests after async device op");
-
-        return 0;
     }
 
-    /* Prepare at most one pending response per client. */
+    /*
+     * The scan runs even while an async device operation is in flight.  The
+     * signal has already been drained, so a client this pass skipped would
+     * have nothing left to wake the loop on its behalf.
+     */
     for (size_t i = 0; i < state->clients.len;) {
         struct client *client = state->clients.d[i];
         if (client == NULL) {
             i++;
             continue;
+        }
+
+        visits++;
+
+        if (client->pending_design_write) {
+            polls++;
         }
 
         ret = client_finalize_pending_design_write(client);
@@ -829,6 +915,7 @@ int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user
          * client's epoll events so that EPOLLOUT triggers a send.
          */
         if (ret == 1) {
+            completions++;
             ret = client_update_wanted_epoll_events(client, client->event_source);
             if (ret == -1) {
                 client_disconnect(state, client,
@@ -838,6 +925,8 @@ int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user
         }
         i++;
     }
+
+    account_async_work(state, started_nsec, visits, polls, completions);
 
     return 0;
 }
@@ -1617,10 +1706,14 @@ static void client_deliver_async_device_op_result(struct client *client, uint16_
  * The worker result is delivered regardless of client presence so the guard is
  * always cleared -- e.g. if the requesting client disconnected mid-operation.
  *
- * @param state  The daemon state.
+ * @param state        The daemon state.
+ * @param visits       Incremented once per client walked.
+ * @param polls        Incremented once per client found waiting on the operation.
+ * @param completions  Incremented once per response prepared.
  * @return 0 on success, negative on fatal error.
  */
-static int process_async_device_op_completion(struct vrtd *state)
+static int process_async_device_op_completion(struct vrtd *state, uint64_t *visits,
+                                              uint64_t *polls, uint64_t *completions)
 {
     if (state->flash_worker == NULL) {
         state->async_device_op_in_progress = false;
@@ -1644,12 +1737,21 @@ static int process_async_device_op_completion(struct vrtd *state)
 
     for (size_t i = 0; i < state->clients.len;) {
         struct client *client = state->clients.d[i];
-        if (client == NULL || !client->pending_async_device_op) {
+        if (client == NULL) {
             i++;
             continue;
         }
 
+        (*visits)++;
+
+        if (!client->pending_async_device_op) {
+            i++;
+            continue;
+        }
+
+        (*polls)++;
         client_deliver_async_device_op_result(client, result);
+        (*completions)++;
 
         ret = client_update_wanted_epoll_events(client, client->event_source);
         if (ret == -1) {
@@ -1672,10 +1774,13 @@ static int process_async_device_op_completion(struct vrtd *state)
  * draining stops so the remaining requests stay queued until that operation
  * completes.
  *
- * @param state  The daemon state.
+ * @param state        The daemon state.
+ * @param visits       Incremented once per client walked.
+ * @param completions  Incremented once per response prepared.
  * @return 0 on success, negative on fatal error.
  */
-static int drain_deferred_requests(struct vrtd *state)
+static int drain_deferred_requests(struct vrtd *state, uint64_t *visits,
+                                   uint64_t *completions)
 {
     for (size_t i = 0; i < state->clients.len;) {
         struct client *client = state->clients.d[i];
@@ -1683,6 +1788,9 @@ static int drain_deferred_requests(struct vrtd *state)
             i++;
             continue;
         }
+
+        (*visits)++;
+
         if (!client->have_request || client->have_response) {
             i++;
             continue;
@@ -1696,6 +1804,11 @@ static int drain_deferred_requests(struct vrtd *state)
         if (ret == -1) {
             client_disconnect(state, client, "deferred request failure");
             continue;
+        }
+
+        /* A request that started a new async operation has no response yet. */
+        if (client->have_response) {
+            (*completions)++;
         }
 
         ret = client_update_wanted_epoll_events(client, client->event_source);

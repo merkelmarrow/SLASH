@@ -31,6 +31,33 @@
 
 struct flash_worker;
 
+/**
+ * @brief Service accounting for the handler that retires asynchronous work.
+ *
+ * Totals accumulate over a reporting window and are summarised onto the unit's
+ * status line.  Only the handler can separate the time it spends preparing
+ * responses from the time it spends looking for work that has not finished,
+ * which is what tells a loop out of capacity from one waiting on a card.
+ */
+struct vrtd_async_work_stats {
+    /** @brief Monotonic nanosecond timestamp the current window opened at. */
+    uint64_t window_start_nsec;
+    /** @brief Handler invocations in the current window. */
+    uint64_t wakeups;
+    /** @brief Clients the handler walked past, whether or not they had work.
+     *  Only meaningful alongside @ref polls: the difference is the wasted
+     *  part of the scan. */
+    uint64_t visits;
+    /** @brief Clients found with an operation in flight. See @ref visits. */
+    uint64_t polls;
+    /** @brief Responses the handler prepared. */
+    uint64_t completions;
+    /** @brief Total time spent inside the handler. */
+    uint64_t busy_nsec;
+    /** @brief Longest single handler invocation. */
+    uint64_t max_nsec;
+};
+
 struct vrtd {
     struct config *config;
 
@@ -73,6 +100,9 @@ struct vrtd {
      * async device operation owns @ref devices from the worker thread.
      */
     struct uint64_array deferred_buffer_cleanup_conn_ids;
+
+    /** @brief Service accounting for the deferred work handler. */
+    struct vrtd_async_work_stats async_work_stats;
 };
 
 #endif // VRTD_STATE_H

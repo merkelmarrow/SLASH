@@ -79,6 +79,32 @@ The daemon reads its configuration from `/etc/vrt/vrtd.conf` (see
 an INI-style format to define roles, user permissions, and per-device
 access rules.
 
+### Observing the event loop
+
+While the daemon is retiring asynchronous work it summarises each
+second onto its service status line, which needs no configuration
+change to read:
+
+```bash
+systemctl show vrtd -p StatusText --value
+# Async work over 1000 ms: 50 wakeups, 12800 visits, 12794 polls, 12794 completions, 15400 us busy, 400 us longest
+```
+
+`wakeups` counts event-loop callbacks that looked for finished work,
+`visits` counts connections walked past while looking, `polls` counts
+those found with an operation outstanding, and `completions` counts
+client responses prepared. `busy` and `longest` are time spent inside
+the callback. Together they separate a loop that is out of capacity
+from one that is waiting on the card: `busy` approaching the wall time
+means the former, and `visits` far exceeding `polls` means the scan is
+costing more than the work it finds.
+
+The callback writes the line, so the window only advances when the
+callback runs. An idle daemon leaves whatever the last window reported
+in place rather than reporting a quiet second, so read the line twice
+before treating it as current. The unit sets `LogLevelMax=info`, so
+nothing at `LOG_DEBUG` reaches the journal.
+
 ## Minimum toolchain versions
 
 The baseline is Ubuntu 22.04 LTS/RHEL 9. Lower versions may work but are

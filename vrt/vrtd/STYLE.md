@@ -401,6 +401,17 @@ LOG(LOG_DEBUG, "Buffer allocated: addr=0x%llx size=%llu", addr, size);
 Log levels follow the syslog convention: `LOG_CRIT`, `LOG_ERR`,
 `LOG_WARNING`, `LOG_INFO`, `LOG_DEBUG`.
 
+### `LOG_DEBUG` does not reach the journal in production
+
+`systemd/vrtd.service` sets `LogLevelMax=info`, so journald drops everything the unit emits below `LOG_INFO` in priority *before storage*. No `journalctl` flag or group membership recovers it, because the record was never written. Treat every `LOG_DEBUG` call as reaching a reader only in these two cases:
+
+- the daemon is run outside systemd with `VRTD_LOG` set to a file, which is how the debug sites are normally read during development
+- an operator has installed a drop-in raising `LogLevelMax` for the duration of an investigation
+
+That is the intended arrangement for the existing sites, which are per-request and per-connection tracing: admitting them by default would put thousands of lines a second into the journal of a busy daemon. Do not raise `LogLevelMax` in the shipped unit to make one message visible.
+
+The corollary is that `LOG_DEBUG` is the wrong home for anything an operator needs on a daemon nobody has prepared for debugging. Periodic service statistics belong on the unit's status line via `sd_notify(0, "STATUS=...")`, which is readable as shipped with `systemctl status vrtd` or `systemctl show vrtd -p StatusText`, costs nothing when unread, and carries a current value rather than a history.
+
 Prefer the `_LOG` variants of the `PROPAGATE_ERROR` macros over a
 manual `LOG` + `return -1` pair when the error propagation pattern
 fits — they are more concise and harder to get wrong.
