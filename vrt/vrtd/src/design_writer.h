@@ -45,6 +45,8 @@
 
 #include <slash/qdma.h>
 
+#include "completion.h"
+
 /**
  * @brief State for the asynchronous FPGA bitstream writer.
  *
@@ -81,6 +83,8 @@ struct design_writer {
     bool stop;
     /** @brief Result code from the most recent write (0 = success, negative = error). */
     int last_error;
+    /** @brief Wakes the event loop once a write has been published (non-owning). */
+    struct completion_signal *completion;
 
     /* Initialization tracking flags */
 
@@ -98,10 +102,16 @@ struct design_writer {
  * Allocates a QDMA queue pair for bitstream transfer, initializes the
  * mutex/condvar, and starts the background worker thread.
  *
+ * The completion signal is taken here rather than through a setter, so that a
+ * writer has one before its thread can finish a write.
+ *
  * @param qdma QDMA subsystem handle (borrowed, must outlive the design_writer).
+ * @param completion Signal to raise once a result is published (borrowed, must
+ *                   outlive the design_writer, may be NULL).
  * @return Heap-allocated design_writer on success, NULL on failure.
  */
-struct design_writer *design_writer_create(struct slash_qdma *qdma);
+struct design_writer *design_writer_create(struct slash_qdma *qdma,
+                                           struct completion_signal *completion);
 
 /**
  * @brief Submit a bitstream file descriptor for asynchronous writing.

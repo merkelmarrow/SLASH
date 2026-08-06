@@ -54,8 +54,10 @@
 #include <syslog.h>
 #include <systemd/sd-journal.h>
 
-static int devices_open(struct device_ptr_array *devices, size_t pathc, char ** paths);
-static int device_open(struct device **d, const char *path);
+static int devices_open(struct device_ptr_array *devices, size_t pathc,
+                        char **paths, struct completion_signal *completions);
+static int device_open(struct device **d, const char *path,
+                       struct completion_signal *completions);
 static bool devices_contains_path(const struct device_ptr_array *devices, const char *path);
 static int device_read_pci_info(struct device *d, struct vrtd_pci_info *out);
 
@@ -121,7 +123,8 @@ static int open_paired_qdma(const char *ctl_path, struct slash_qdma **out)
  * @return 0 on success (including the case where no devices are found),
  *         -1 on glob or device-open error.
  */
-int devices_discover_and_open(struct device_ptr_array *devices)
+int devices_discover_and_open(struct device_ptr_array *devices,
+                              struct completion_signal *completions)
 {
     _cleanup_(globfree)
     glob_t g = {0};
@@ -148,7 +151,7 @@ int devices_discover_and_open(struct device_ptr_array *devices)
 
     LOG(LOG_INFO, "Discovered %zu device(s) matching /dev/slash_ctl*", g.gl_pathc);
 
-    return devices_open(devices, g.gl_pathc, g.gl_pathv);
+    return devices_open(devices, g.gl_pathc, g.gl_pathv, completions);
 }
 
 /**
@@ -163,7 +166,8 @@ int devices_discover_and_open(struct device_ptr_array *devices)
  * @param paths    Array of /dev/ path strings.
  * @return 0 on success, -1 on error (logged).
  */
-static int devices_open(struct device_ptr_array *devices, size_t pathc, char **paths)
+static int devices_open(struct device_ptr_array *devices, size_t pathc,
+                        char **paths, struct completion_signal *completions)
 {
     for (size_t i = 0; i < pathc; ++i) {
         const char *path = paths[i];
@@ -175,7 +179,7 @@ static int devices_open(struct device_ptr_array *devices, size_t pathc, char **p
         _cleanup_(cleanup_devicep)
         struct device *d = NULL;
 
-        int ret = device_open(&d, path);
+        int ret = device_open(&d, path, completions);
         PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to open device %s", path);
 
         ret = device_ptr_array_push_move(devices, &d);
@@ -207,7 +211,8 @@ static int devices_open(struct device_ptr_array *devices, size_t pathc, char **p
  * @param path  /dev/ path of the control device (e.g., "/dev/slash_ctl0").
  * @return 0 on success, -1 on error (logged).
  */
-static int device_open(struct device **out, const char *path)
+static int device_open(struct device **out, const char *path,
+                       struct completion_signal *completions)
 {
     PROPAGATE_ERROR_NULL_LOG(out, LOG_ERR, "Internal error: bad call of device_open: null out");
     PROPAGATE_ERROR_NULL_LOG(path, LOG_ERR, "Internal error: bad call of device_open: null path");
@@ -220,6 +225,7 @@ static int device_open(struct device **out, const char *path)
     d->jtag = false;
 
     d->path = strdup(path);
+    d->completions = completions;
     PROPAGATE_ERROR_NULL_STDC_LOG(d->path, LOG_ERR, "Failed to allocate memory for device data");
 
     /* Step 1: Open the libslash control device for ioctl-based communication. */
@@ -255,7 +261,7 @@ static int device_open(struct device **out, const char *path)
                 d->path);
         } else if (d->qdma != NULL) {
             /* QDMA available -- create the design writer for bitstream programming. */
-            d->design_writer = design_writer_create(d->qdma);
+            d->design_writer = design_writer_create(d->qdma, completions);
             PROPAGATE_ERROR_NULL_STDC_LOG(d->design_writer, LOG_ERR, "Error creating design writer for %s", d->path);
         } else {
             LOG(LOG_WARNING, "No QDMA device paired with %s", d->path);

@@ -53,6 +53,8 @@
 
 #include <vrtd/wire.h>
 
+#include "completion.h"
+
 struct device;
 struct device_ptr_array;
 
@@ -62,10 +64,15 @@ struct flash_worker;
 /**
  * @brief Create a flash worker and start its background thread.
  *
+ * The completion signal is taken here rather than through a setter, so that a
+ * worker has one before its thread can finish a job.
+ *
+ * @param completion Signal to raise once a result is published (borrowed, must
+ *                   outlive the worker, may be NULL).
  * @return Heap-allocated flash_worker on success, NULL on failure.  The caller
  *         must eventually release it with cleanup_flash_worker().
  */
-struct flash_worker *flash_worker_create(void);
+struct flash_worker *flash_worker_create(struct completion_signal *completion);
 
 /**
  * @brief Submit a cfgmem programming job for asynchronous execution.

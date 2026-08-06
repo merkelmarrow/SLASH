@@ -105,7 +105,7 @@ TEST(DeviceCleanupTest, CleanupWithDesignWriter) {
     ASSERT_NE(d->ctl, nullptr);
     d->qdma = slash_qdma_open("@mock");
     ASSERT_NE(d->qdma, nullptr);
-    d->design_writer = design_writer_create(d->qdma);
+    d->design_writer = design_writer_create(d->qdma, nullptr);
     ASSERT_NE(d->design_writer, nullptr);
 
     cleanup_device(d);
@@ -165,7 +165,7 @@ TEST(DeviceCleanupTest, CleanupWithBuffers) {
 
 TEST(DeviceDiscoveryTest, DiscoverAndOpen) {
     struct device_ptr_array devices = device_ptr_array_init();
-    int ret = devices_discover_and_open(&devices);
+    int ret = devices_discover_and_open(&devices, nullptr);
 
     if (devices.len == 0) {
         device_ptr_array_free(&devices);

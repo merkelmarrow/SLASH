@@ -24,6 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "completion.h"
 #include "device.h"
 #include "config.h"
 #include "serve.h"
@@ -37,6 +38,15 @@ struct vrtd {
     uint64_t next_conn_id;
 
     struct device_ptr_array devices;
+
+    /**
+     * @brief Wakeup raised by every worker thread that finishes a job
+     * (owning, may be NULL).
+     *
+     * Must outlive everything that raises it, so it is released last during
+     * shutdown.
+     */
+    struct completion_signal *completions;
 
     /**
      * @brief Background worker that runs cfgmem (flash) programming off the

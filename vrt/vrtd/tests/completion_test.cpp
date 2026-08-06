@@ -19,25 +19,49 @@
  */
 
 /**
- * Driven against a real sd-event loop, because the ordering rule in
- * completion.h is about what the loop sees.
+ * Both sides of the handover are driven for real, an sd-event loop on one and
+ * the design writer's own worker thread on the other, because a fake on either
+ * side would leave the ordering rule in completion.h asserted by nothing.
  */
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <thread>
+#include <vector>
 
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <systemd/sd-event.h>
+#include <unistd.h>
 
 extern "C" {
+#include <slash/qdma.h>
 #include "completion.h"
+#include "design_writer.h"
 }
 
 namespace {
 
 constexpr uint64_t kWakeTimeoutUsec = 10 * 1000 * 1000;
+
+int make_bitstream_fd(uint8_t fill, size_t len)
+{
+    int fd = memfd_create("bitstream", MFD_CLOEXEC);
+    if (fd < 0)
+        return -1;
+
+    std::vector<uint8_t> buf(len, fill);
+    if (write(fd, buf.data(), len) != static_cast<ssize_t>(len)) {
+        close(fd);
+        return -1;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 /** An event loop watching one completion signal, as the daemon runs it. */
 class LoopFixture : public ::testing::Test {
@@ -115,6 +139,65 @@ TEST_F(LoopFixture, ARaiseDuringInspectionIsNotSwallowed)
 
     EXPECT_TRUE(runOnce());
     EXPECT_EQ(wakeups_, 2);
+}
+
+/** The same loop, woken by a real worker thread rather than by the test. */
+class WorkerHandoverTest : public LoopFixture {
+   protected:
+    struct slash_qdma    *qdma_   = nullptr;
+    struct design_writer *writer_ = nullptr;
+
+    void SetUp() override {
+        LoopFixture::SetUp();
+        qdma_ = slash_qdma_open("@mock");
+        ASSERT_NE(qdma_, nullptr);
+        writer_ = design_writer_create(qdma_, completion_);
+        ASSERT_NE(writer_, nullptr);
+    }
+
+    void TearDown() override {
+        cleanup_design_writer(writer_);
+        slash_qdma_close(qdma_);
+        LoopFixture::TearDown();
+    }
+};
+
+TEST_F(WorkerHandoverTest, AFinishedWriteWakesTheLoopWithItsResultReady)
+{
+    int fd = make_bitstream_fd(0xCD, 8192);
+    ASSERT_GE(fd, 0);
+
+    ASSERT_EQ(design_writer_submit_fd_async(writer_, fd), 0);
+
+    /* Deliberately does not poll the writer: only the raise can wake the loop,
+     * and the raise follows the publish. */
+    ASSERT_TRUE(runOnce()) << "the finished write never woke the event loop";
+    ASSERT_EQ(wakeups_, 1);
+
+    bool done = false;
+    int last_error = -1;
+    ASSERT_EQ(design_writer_poll_result(writer_, &done, &last_error), 0);
+    EXPECT_TRUE(done) << "the loop woke before the result was published";
+    EXPECT_EQ(last_error, 0);
+}
+
+TEST_F(WorkerHandoverTest, AFailedWriteWakesTheLoopToo)
+{
+    int fd = make_bitstream_fd(0xCD, 4096);
+    ASSERT_GE(fd, 0);
+
+    ASSERT_EQ(close(writer_->fd), 0);
+    writer_->fd = -1;
+
+    ASSERT_EQ(design_writer_submit_fd_async(writer_, fd), 0);
+
+    ASSERT_TRUE(runOnce()) << "the failed write never woke the event loop";
+
+    bool done = false;
+    int last_error = 0;
+    ASSERT_EQ(design_writer_poll_result(writer_, &done, &last_error), 0);
+    EXPECT_TRUE(done);
+    EXPECT_NE(last_error, 0);
 }
 
 TEST(CompletionSignalTest, AcceptsNoSignalEverywhere)

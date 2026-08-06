@@ -40,6 +40,7 @@
 
 #include "config.h"
 #include "array.h"
+#include "completion.h"
 #include "utils.h"
 #include "state.h"
 #include "accept.h"
@@ -86,7 +87,14 @@ int main(void)
         exit(EXIT_FAILURE);
     }
 
-    ret = devices_discover_and_open(&state.devices);
+    /* Created before anything that starts a worker thread. */
+    state.completions = completion_signal_create();
+    if (state.completions == NULL) {
+        LOG(LOG_CRIT, "Failed to create completion signal: %m");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = devices_discover_and_open(&state.devices, state.completions);
     if (ret == -1) {
         LOG(LOG_CRIT, "Failed to load devices");
         exit(EXIT_FAILURE);
@@ -99,7 +107,7 @@ int main(void)
      * reset) off the event-loop thread so the loop stays responsive enough to
      * feed the systemd watchdog while a device is being reprogrammed.
      */
-    state.flash_worker = flash_worker_create();
+    state.flash_worker = flash_worker_create(state.completions);
     if (state.flash_worker == NULL) {
         LOG(LOG_CRIT, "Failed to create flash worker");
         exit(EXIT_FAILURE);
@@ -167,7 +175,17 @@ int main(void)
 
     cleanup_flash_worker(state.flash_worker);
     state.flash_worker = NULL;
+    client_ptr_array_free(&state.clients);
+    device_ptr_array_free(&state.devices);
     uint64_array_free(&state.deferred_buffer_cleanup_conn_ids);
+
+    /*
+     * Safe only once every thread that can raise has been joined, which the
+     * flash worker and device teardown above between them do.  Clients go
+     * before devices because they point at them.
+     */
+    cleanup_completion_signal(state.completions);
+    state.completions = NULL;
 
     globals_destroy();
     vrtd_log_close();

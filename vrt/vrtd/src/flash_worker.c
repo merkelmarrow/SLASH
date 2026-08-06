@@ -117,6 +117,9 @@ struct flash_worker {
 
     /** @brief VRTD_RET_* result of the most recently completed job. */
     uint16_t result;
+
+    /** @brief Wakes the event loop once a result has been published (non-owning). */
+    struct completion_signal *completion;
 };
 
 static uint64_t monotonic_msec(void)
@@ -301,7 +304,11 @@ static void *flash_worker_thread(void *arg)
             result
         );
         (void) pthread_cond_broadcast(&worker->cond);
+        struct completion_signal *completion = worker->completion;
         (void) pthread_mutex_unlock(&worker->mutex);
+
+        /* Raised after the result is published, never before. */
+        completion_signal_raise(completion);
     }
 
     return NULL;
@@ -373,11 +380,13 @@ static void cleanup_flash_worker_resourcesp(struct flash_worker **workerp)
 /**
  * Initialize a flash_worker: sync primitives + background thread.
  */
-static int flash_worker_init(struct flash_worker *worker)
+static int flash_worker_init(struct flash_worker *worker,
+                             struct completion_signal *completion)
 {
     PROPAGATE_ERROR_NULL_LOG(worker, LOG_ERR, "Failed to initialize flash worker: invalid worker");
 
     *worker = (struct flash_worker) {
+        .completion = completion,
         .thread_started = false,
         .stop = false,
         .busy = false,
@@ -421,7 +430,7 @@ static int flash_worker_init(struct flash_worker *worker)
     return 0;
 }
 
-struct flash_worker *flash_worker_create(void)
+struct flash_worker *flash_worker_create(struct completion_signal *completion)
 {
     _cleanup_(cleanup_flash_workerp)
     struct flash_worker *worker = calloc(1, sizeof(*worker));
@@ -430,7 +439,7 @@ struct flash_worker *flash_worker_create(void)
         return NULL;
     }
 
-    int ret = flash_worker_init(worker);
+    int ret = flash_worker_init(worker, completion);
     if (ret != 0) {
         return NULL;
     }

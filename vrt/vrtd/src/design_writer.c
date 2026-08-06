@@ -407,7 +407,11 @@ static void *design_writer_thread(void *arg)
         writer->busy = false;
         writer->last_error = transfer_errno;
         (void) pthread_cond_broadcast(&writer->cond);
+        struct completion_signal *completion = writer->completion;
         (void) pthread_mutex_unlock(&writer->mutex);
+
+        /* Raised after the result is published, never before. */
+        completion_signal_raise(completion);
     }
 
     return NULL;
@@ -662,17 +666,20 @@ static int design_writer_start_thread(struct design_writer *writer)
  * Uses a _cleanup_ rollback guard: if any step fails, all resources
  * initialized up to that point are automatically released.
  *
- * @param writer  Pre-allocated design_writer struct to initialize.
- * @param qdma    QDMA subsystem handle (non-owning reference; must outlive the writer).
+ * @param writer      Pre-allocated design_writer struct to initialize.
+ * @param qdma        QDMA subsystem handle (non-owning reference; must outlive the writer).
+ * @param completion  Signal the worker raises once a result is published.
  * @return 0 on success, -1 on failure.
  */
-static int design_writer_init(struct design_writer *writer, struct slash_qdma *qdma)
+static int design_writer_init(struct design_writer *writer, struct slash_qdma *qdma,
+                              struct completion_signal *completion)
 {
     PROPAGATE_ERROR_NULL_LOG(writer, LOG_ERR, "Failed to initialize design writer: invalid writer");
     PROPAGATE_ERROR_NULL_LOG(qdma, LOG_ERR, "Failed to initialize design writer: invalid qdma");
 
     *writer = (struct design_writer) {
         .qdma = qdma,
+        .completion = completion,
         .qid = 0,
         .fd = -1,
         .qpair_created = false,
@@ -714,11 +721,14 @@ static int design_writer_init(struct design_writer *writer, struct slash_qdma *q
  * ownership is transferred to *writerp.  On failure, all resources are
  * cleaned up and *writerp is left unchanged.
  *
- * @param qdma     QDMA subsystem handle.
- * @param writerp  Output pointer to receive the new design_writer.
+ * @param qdma        QDMA subsystem handle.
+ * @param completion  Signal the worker raises once a result is published.
+ * @param writerp     Output pointer to receive the new design_writer.
  * @return 0 on success, -1 on failure.
  */
-static int design_writer_create_internal(struct slash_qdma *qdma, struct design_writer **writerp)
+static int design_writer_create_internal(struct slash_qdma *qdma,
+                                         struct completion_signal *completion,
+                                         struct design_writer **writerp)
 {
     PROPAGATE_ERROR_NULL_LOG(writerp, LOG_ERR, "Failed to create design writer: invalid output pointer");
 
@@ -726,7 +736,7 @@ static int design_writer_create_internal(struct slash_qdma *qdma, struct design_
     struct design_writer *writer = calloc(1, sizeof(*writer));
     PROPAGATE_ERROR_NULL_STDC_LOG(writer, LOG_ERR, "Failed to allocate design writer");
 
-    int ret = design_writer_init(writer, qdma);
+    int ret = design_writer_init(writer, qdma, completion);
     PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to initialize design writer");
 
     *writerp = writer;
@@ -746,15 +756,18 @@ static int design_writer_create_internal(struct slash_qdma *qdma, struct design_
  * The returned writer is immediately ready for design_writer_submit_fd() or
  * design_writer_submit_fd_async() calls.
  *
- * @param qdma  QDMA subsystem handle (must remain valid for the lifetime of
- *              the returned writer).
+ * @param qdma        QDMA subsystem handle (must remain valid for the lifetime
+ *                    of the returned writer).
+ * @param completion  Signal the worker raises once a result is published
+ *                    (borrowed, must outlive the writer, may be NULL).
  * @return A fully initialized design_writer on success, or NULL on failure.
  *         The caller must eventually call cleanup_design_writer() to free it.
  */
-struct design_writer *design_writer_create(struct slash_qdma *qdma)
+struct design_writer *design_writer_create(struct slash_qdma *qdma,
+                                           struct completion_signal *completion)
 {
     struct design_writer *writer = NULL;
-    if (design_writer_create_internal(qdma, &writer) == -1) {
+    if (design_writer_create_internal(qdma, completion, &writer) == -1) {
         return NULL;
     }
 

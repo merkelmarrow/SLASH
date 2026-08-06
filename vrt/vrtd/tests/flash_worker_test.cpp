@@ -30,7 +30,7 @@ extern "C" {
 }
 
 TEST(FlashWorkerTest, UnknownJobReturnsEnoent) {
-    struct flash_worker *worker = flash_worker_create();
+    struct flash_worker *worker = flash_worker_create(nullptr);
     ASSERT_NE(worker, nullptr);
 
     struct vrtd_cfgmem_program_status status {};
@@ -42,7 +42,7 @@ TEST(FlashWorkerTest, UnknownJobReturnsEnoent) {
 }
 
 TEST(FlashWorkerTest, WrongOwnerStatusReturnsEacces) {
-    struct flash_worker *worker = flash_worker_create();
+    struct flash_worker *worker = flash_worker_create(nullptr);
     ASSERT_NE(worker, nullptr);
 
     struct device device {};
@@ -86,7 +86,7 @@ TEST(FlashWorkerTest, WrongOwnerStatusReturnsEacces) {
 }
 
 TEST(FlashWorkerTest, ResetJobCompletesWithoutInputFd) {
-    struct flash_worker *worker = flash_worker_create();
+    struct flash_worker *worker = flash_worker_create(nullptr);
     ASSERT_NE(worker, nullptr);
 
     struct device device {};

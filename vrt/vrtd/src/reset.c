@@ -181,6 +181,7 @@ uint16_t reset_with_ami_partition_progress(
     void *progress_ctx
 )
 {
+    struct completion_signal *completions = device->completions;
     /*
      * Step 1: Compute BDF (Bus:Device.Function) strings for all three PFs.
      * All PFs share the same bus:device but have different function numbers.
@@ -482,7 +483,7 @@ uint16_t reset_with_ami_partition_progress(
         progress_ctx,
         VRTD_CFGMEM_PROGRAM_PHASE_REDISCOVERING_DEVICE
     );
-    ret = devices_discover_and_open(devices);
+    ret = devices_discover_and_open(devices, completions);
     if (ret != 0) {
         LOG(LOG_ERR, "reset_with_ami: devices_discover_and_open failed after reset");
         return VRTD_RET_INTERNAL_ERROR;

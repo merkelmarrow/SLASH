@@ -42,6 +42,7 @@
 
 #include "array.h"
 #include "buffer.h"
+#include "completion.h"
 
 struct design_writer;
 struct clock_driver;
@@ -61,6 +62,10 @@ struct device {
     struct slash_ctldev *ctl;
     /** @brief libslash QDMA subsystem handle for DMA queue management (owning). */
     struct slash_qdma *qdma;
+    /** @brief Wakeup this device's workers raise on completion (non-owning).
+     *  Daemon-wide state, kept here so that a reset which frees the device can
+     *  pass it back to devices_discover_and_open(). */
+    struct completion_signal *completions;
     /** @brief BAR metadata (size, flags, physical address) for each of the 6 PCI BARs.
      *  NULL if the BAR is not present or not mapped. Owning pointers. */
     struct slash_ioctl_bar_info *bar_info[6];
@@ -112,8 +117,10 @@ DECLARE_OWNING_PTR_ARRAY(device_ptr_array, struct device *, cleanup_device);
  *
  * @param[out] devices Array to populate with discovered device pointers.
  *                     The array takes ownership of all allocated devices.
+ * @param completions Signal the devices' workers raise on completion (may be NULL).
  * @return 0 on success, -1 on error (partially discovered devices are cleaned up).
  */
-int devices_discover_and_open(struct device_ptr_array *devices);
+int devices_discover_and_open(struct device_ptr_array *devices,
+                              struct completion_signal *completions);
 
 #endif // VRTD_DEVICE_H

@@ -65,7 +65,7 @@ static int make_bitstream_fd(uint8_t fill, size_t len)
 // ─── Null / argument validation (always run, no fixture needed) ───────────────
 
 TEST(DesignWriterNullTest, CreateNullQdma) {
-    EXPECT_EQ(design_writer_create(nullptr), nullptr);
+    EXPECT_EQ(design_writer_create(nullptr, nullptr), nullptr);
 }
 
 TEST(DesignWriterNullTest, SubmitFdNullWriter) {
@@ -85,7 +85,7 @@ TEST(DesignWriterNullTest, SubmitAsyncNullWriter) {
 TEST(DesignWriterNullTest, SubmitAsyncInvalidFd) {
     struct slash_qdma *qdma = slash_qdma_open("@mock");
     ASSERT_NE(qdma, nullptr);
-    struct design_writer *dw = design_writer_create(qdma);
+    struct design_writer *dw = design_writer_create(qdma, nullptr);
     ASSERT_NE(dw, nullptr);
 
     EXPECT_EQ(design_writer_submit_fd_async(dw, -1), -1);
@@ -103,7 +103,7 @@ TEST(DesignWriterNullTest, PollResultNullWriter) {
 TEST(DesignWriterNullTest, PollResultNullDone) {
     struct slash_qdma *qdma = slash_qdma_open("@mock");
     ASSERT_NE(qdma, nullptr);
-    struct design_writer *dw = design_writer_create(qdma);
+    struct design_writer *dw = design_writer_create(qdma, nullptr);
     ASSERT_NE(dw, nullptr);
 
     int last_error = 0;
@@ -116,7 +116,7 @@ TEST(DesignWriterNullTest, PollResultNullDone) {
 TEST(DesignWriterNullTest, PollResultNullLastError) {
     struct slash_qdma *qdma = slash_qdma_open("@mock");
     ASSERT_NE(qdma, nullptr);
-    struct design_writer *dw = design_writer_create(qdma);
+    struct design_writer *dw = design_writer_create(qdma, nullptr);
     ASSERT_NE(dw, nullptr);
 
     bool done = false;
@@ -140,7 +140,7 @@ class DesignWriterTest : public ::testing::Test {
     void SetUp() override {
         qdma_ = slash_qdma_open("@mock");
         ASSERT_NE(qdma_, nullptr);
-        writer_ = design_writer_create(qdma_);
+        writer_ = design_writer_create(qdma_, nullptr);
         ASSERT_NE(writer_, nullptr);
     }
 
@@ -274,7 +274,7 @@ TEST_F(DesignWriterTest, DoubleSubmitRejected) {
 TEST_F(DesignWriterTest, CleanupWhileIdle) {
     /* Immediate cleanup after create — TearDown does this, but we exercise it
      * explicitly here with a freshly created writer to confirm no deadlock. */
-    struct design_writer *dw = design_writer_create(qdma_);
+    struct design_writer *dw = design_writer_create(qdma_, nullptr);
     ASSERT_NE(dw, nullptr);
     cleanup_design_writer(dw);
 }
