@@ -443,12 +443,15 @@ TEST(Ancillary, RequestOpcodeDescriptorPolicy)
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_DESIGN_WRITE), 1);
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_CFGMEM_PROGRAM), 1);
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_CFGMEM_PROGRAM_START), 1);
+    EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_DMABUF_REGISTER), 1);
+    EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_DMABUF_UNREGISTER), 0);
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_GET_NUM_DEVICES), 0);
     EXPECT_EQ(vrtd_request_expected_fds(UINT16_MAX), 0);
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_GET_BAR_FD, nullptr), 1);
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_QDMA_QPAIR_GET_FD, nullptr), 1);
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_BUFFER_OPEN, nullptr), 1);
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_GET_NUM_DEVICES, nullptr), 0);
+    EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_DMABUF_REGISTER, nullptr), 0);
     EXPECT_TRUE(vrtd_response_expected_size(VRTD_REQ_GET_NUM_DEVICES,
                                             &expectedSize));
     EXPECT_EQ(expectedSize, sizeof(vrtd_resp_get_num_devices));
@@ -456,6 +459,12 @@ TEST(Ancillary, RequestOpcodeDescriptorPolicy)
                                             &expectedSize));
     EXPECT_EQ(expectedSize, SIZE_MAX);
     EXPECT_FALSE(vrtd_response_expected_size(UINT16_MAX, &expectedSize));
+    EXPECT_TRUE(vrtd_response_expected_size(VRTD_REQ_DMABUF_REGISTER,
+                                            &expectedSize));
+    EXPECT_EQ(expectedSize, sizeof(vrtd_resp_dmabuf_register));
+    EXPECT_TRUE(vrtd_response_expected_size(VRTD_REQ_DMABUF_UNREGISTER,
+                                            &expectedSize));
+    EXPECT_EQ(expectedSize, sizeof(vrtd_resp_dmabuf_unregister));
 }
 
 TEST(AncillaryIntegration, FatalInputRemovesClient)
