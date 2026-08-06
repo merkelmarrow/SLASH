@@ -1185,3 +1185,68 @@ enum vrtd_ret vrtd_get_sensor_info(
 
     return VRTD_RET_OK;
 }
+
+enum vrtd_ret vrtd_dmabuf_register(
+    int fd,
+    uint32_t dev,
+    int dmabuf_fd,
+    uint64_t offset,
+    uint64_t length,
+    struct vrtd_dmabuf_registration *reg_out
+)
+{
+    if (reg_out == NULL || dmabuf_fd < 0) {
+        return VRTD_RET_BAD_LIB_CALL;
+    }
+    /* Without this an already-closed descriptor fails inside sendmsg() and
+     * would be reported as a broken connection rather than a bad argument. */
+    if (fcntl(dmabuf_fd, F_GETFD) == -1) {
+        return VRTD_RET_BAD_LIB_CALL;
+    }
+    memset(reg_out, 0, sizeof(*reg_out));
+
+    struct vrtd_req_dmabuf_register req = {
+        .dev_number = dev,
+        .offset = offset,
+        .length = length,
+    };
+    struct vrtd_resp_dmabuf_register resp = {0};
+
+    /* The daemon duplicates the descriptor, so ownership stays with the
+     * caller. */
+    enum vrtd_ret ret = vrtd_raw_request(fd, VRTD_REQ_DMABUF_REGISTER,
+                                         &req, sizeof(req),
+                                         &resp, sizeof(resp),
+                                         NULL, &dmabuf_fd);
+    if (ret != VRTD_RET_OK) {
+        return ret;
+    }
+
+    reg_out->token = resp.registration_token;
+    reg_out->length = resp.length;
+    reg_out->exported_size = resp.exported_size;
+    reg_out->peer2peer = resp.peer2peer;
+    reg_out->transfer_hint = resp.transfer_hint;
+
+    return VRTD_RET_OK;
+}
+
+enum vrtd_ret vrtd_dmabuf_unregister(
+    int fd,
+    const struct vrtd_dmabuf_registration *reg
+)
+{
+    if (reg == NULL) {
+        return VRTD_RET_BAD_LIB_CALL;
+    }
+
+    struct vrtd_req_dmabuf_unregister req = {
+        .registration_token = reg->token,
+    };
+    struct vrtd_resp_dmabuf_unregister resp = {0};
+
+    return vrtd_raw_request(fd, VRTD_REQ_DMABUF_UNREGISTER,
+                            &req, sizeof(req),
+                            &resp, sizeof(resp),
+                            NULL, NULL);
+}

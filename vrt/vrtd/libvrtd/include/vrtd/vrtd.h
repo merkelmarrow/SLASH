@@ -736,6 +736,71 @@ enum vrtd_ret vrtd_get_sensor_info(
     uint32_t *num_entries_out
 );
 
+/**
+ * @brief A dma-buf range registered with a device.
+ *
+ * The token is an opaque capability scoped to the connection that created it.
+ * It is never a file descriptor, an IOVA or a daemon pointer.
+ */
+struct vrtd_dmabuf_registration {
+    struct vrtd_dmabuf_registration_token token; ///< Opaque capability.
+    uint64_t length;        ///< Length of the registered range in bytes.
+    uint64_t exported_size; ///< Total size reported by the exporter.
+    uint32_t peer2peer;     ///< Non-zero when the import is peer capable.
+    uint32_t transfer_hint; ///< One of enum slash_qdma_transfer_hint.
+};
+
+/**
+ * @brief Register a range of a dma-buf with a device.
+ *
+ * The descriptor is sent to the daemon via SCM_RIGHTS. The daemon imports the
+ * range and replies with a capability naming it. The caller keeps ownership of
+ * @p dmabuf_fd on every outcome, including failure, and libvrtd never closes
+ * it. Closing it afterwards does not revoke the registration, because the
+ * daemon holds its own reference. Registration requires the dmabuf and
+ * raw-mem-access permissions on @p dev.
+ *
+ * @param fd         Connected vrtd socket file descriptor.
+ * @param dev        Device index (0-based).
+ * @param dmabuf_fd  Descriptor of the dma-buf to register.
+ * @param offset     Byte offset of the range within the dma-buf.
+ * @param length     Non-zero length of the range in bytes.
+ * @param reg_out    Output pointer for the registration, zeroed on failure.
+ *
+ * @return #VRTD_RET_OK on success; #VRTD_RET_BAD_LIB_CALL when @p dmabuf_fd is
+ *         not an open descriptor; #VRTD_RET_AUTH_ERROR when a required
+ *         permission is missing; #VRTD_RET_QUOTA_EXCEEDED when the session
+ *         limit is reached; otherwise a #vrtd_ret error code.
+ * @pre @p dmabuf_fd must be a valid descriptor and @p reg_out must not be NULL.
+ */
+enum vrtd_ret vrtd_dmabuf_register(
+    int fd,
+    uint32_t dev,
+    int dmabuf_fd,
+    uint64_t offset,
+    uint64_t length,
+    struct vrtd_dmabuf_registration *reg_out
+);
+
+/**
+ * @brief Release a dma-buf registration.
+ *
+ * Revokes the capability immediately. Releasing the daemon's reference to the
+ * descriptor may finish asynchronously. Disconnecting revokes every
+ * registration the connection owns.
+ *
+ * @param fd   Connected vrtd socket file descriptor.
+ * @param reg  Registration from @c vrtd_dmabuf_register().
+ *
+ * @return #VRTD_RET_OK on success; #VRTD_RET_STALE_REGISTRATION_TOKEN when the
+ *         registration was already revoked; otherwise a #vrtd_ret error code.
+ * @pre @p reg must not be NULL.
+ */
+enum vrtd_ret vrtd_dmabuf_unregister(
+    int fd,
+    const struct vrtd_dmabuf_registration *reg
+);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
