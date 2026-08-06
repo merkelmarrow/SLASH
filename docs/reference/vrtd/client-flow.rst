@@ -212,15 +212,30 @@ Common return codes:
 - ``VRTD_RET_OK`` — success.
 - ``VRTD_RET_BAD_LIB_CALL`` — bad library usage (e.g. null out-pointer).
 - ``VRTD_RET_BAD_CONN`` — broken transport (socket errors, daemon not running).
+- ``VRTD_RET_RESPONSE_MISMATCH`` — a reply answered an earlier request, so the
+  connection was shut down. Reconnect; the descriptor is still the caller's to
+  close.
 - ``VRTD_RET_BAD_REQUEST`` — malformed request.
 - ``VRTD_RET_INVALID_ARGUMENT`` — invalid argument.
 - ``VRTD_RET_NOEXIST`` — resource does not exist (e.g. out-of-range index).
 - ``VRTD_RET_INTERNAL_ERROR`` — daemon-side failure; check vrtd logs.
 - ``VRTD_RET_AUTH_ERROR`` — permission denied by role configuration.
+- ``VRTD_RET_BUSY`` means the requested resource is temporarily busy.
+- ``VRTD_RET_UNSUPPORTED`` means the operation is unsupported.
+- ``VRTD_RET_STALE_REGISTRATION_TOKEN`` means a dma-buf registration token is
+  stale or belongs to another session.
+- ``VRTD_RET_QUOTA_EXCEEDED`` means the session dma-buf registration quota was
+  exceeded.
 
 Thread Safety
 =============
 
+- **libvrtd (C)**: a connection descriptor may be used by one thread at a
+  time. The helpers do not lock, so two threads sharing one descriptor
+  interleave their requests and each is offered the other's reply. The client
+  rejects the mismatch with ``VRTD_RET_RESPONSE_MISMATCH`` and shuts the
+  connection down rather than returning one thread's answer to the other.
+  Call ``vrtd_connect()`` per thread.
 - **Session / Device / Bar (C++)**: public methods are thread-safe (internal
   mutex). Object validity is tied to the originating session — closing or
   moving a session invalidates previously obtained ``Device`` / ``Bar`` values.
@@ -241,11 +256,111 @@ Wire Protocol
 
 - Transport: ``AF_UNIX`` + ``SOCK_SEQPACKET``.
 - Messages: request/response headers (size, opcode, seqno) + body.
+- Response matching: every request carries a sequence number no other request
+  from the same process reuses, and the daemon echoes it. A reply carrying any
+  other number answers an earlier request, so libvrtd shuts the connection down
+  rather than hand it to the caller.
 - FD passing: responses may carry a file descriptor via ``SCM_RIGHTS``
   (e.g. for BAR file access).
 - Size limits: request body must not exceed ``VRTD_MSG_MAX_SIZE`` minus headers.
 - Generic escape hatch: ``vrtd_raw_request`` sends arbitrary opcodes; prefer
   typed helpers for normal use.
+
+Dma-buf Registration
+--------------------
+
+This protocol lets a client register a range of a shared Linux dma-buf with a
+vrtd device. Device discovery reserves one C2H queue pair for brokered
+transfers. Registration imports a range into that endpoint without allocating
+another queue pair or starting a transfer.
+
+Registering and unregistering
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To register a range, send ``DMABUF_REGISTER`` with exactly one dma-buf file
+descriptor through ``SCM_RIGHTS``. Its request body names the target device,
+the range offset, and the range length. The body must have the exact documented
+size, and its flags and reserved fields must be zero.
+
+vrtd validates the range and imports it asynchronously. A successful response
+contains an opaque registration token and metadata about the imported range.
+The response never exposes a QDMA control descriptor, queue identifier, IOVA,
+or daemon pointer.
+
+To release a registration, send ``DMABUF_UNREGISTER`` with its token and no
+file descriptor. This request also requires its exact documented body size,
+with flags and reserved fields set to zero. Unregister immediately revokes the
+connection's authority to use the token. Releasing the associated descriptor
+may finish asynchronously.
+
+The device must permit both the caller's ``dmabuf`` and ``raw-mem-access`` role
+permissions and have a dedicated import endpoint. The latter is required
+because transfers name caller-chosen device addresses outside the allocator. A
+device without an import endpoint returns ``VRTD_RET_UNSUPPORTED``. Endpoint
+creation can be unavailable when its QDMA queue pair cannot be allocated or
+started.
+
+The two permissions authorise creation of the connection-scoped registration
+capability. Possession of that capability on the same connection authorises
+unregister without another role lookup. Reloading the
+configuration affects new registrations but does not revoke capabilities that
+were already issued. Unregister, disconnect, device reset or removal, and
+daemon shutdown revoke them.
+
+Registration tokens
+~~~~~~~~~~~~~~~~~~~
+
+A registration token belongs only to the connection that created it. Another
+connection cannot use it, even if it has the same Unix user identity or role.
+A token becomes stale after unregister, disconnect, device reset or removal,
+or daemon shutdown.
+
+Tokens contain a handle and a generation. When a registry slot is reused, its
+generation advances, so a token for an earlier registration cannot affect the
+new one. vrtd never wraps an exhausted generation; it permanently retires that
+slot instead.
+
+Connection and device lifetime
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Disconnecting a client revokes all of that connection's registrations. A
+revoked registration can continue draining an accepted import or close
+operation, but it cannot be used again. Its imported descriptor and device
+endpoint remain owned until completion.
+
+Direct hotplug and removal requests return ``VRTD_RET_BUSY`` while the target
+device has registrations, including registrations still draining cleanup. Retry
+the device operation once cleanup completes. An accepted asynchronous reset or
+cfgmem job revokes and drains registrations before changing hardware. Tokens
+remain stale even if that accepted operation later fails.
+
+Each import is bound to the device endpoint created during discovery. Delayed
+import or close work therefore cannot follow a reused device pathname after a
+device has been rediscovered.
+
+Scope and compatibility
+~~~~~~~~~~~~~~~~~~~~~~~
+
+This protocol revision provides registration and revocation.
+
+Applications should use the typed client helpers rather than assembling these
+messages by hand. libvrtd provides ``vrtd_dmabuf_register()`` and
+``vrtd_dmabuf_unregister()``. libvrtdpp wraps
+them in ``vrtd::Session::registerDmabuf()``, which returns an owning
+``vrtd::DmabufRegistration``. The raw request path remains available for
+protocol testing.
+
+The caller keeps ownership of the dma-buf descriptor on every outcome. Neither
+library closes it, and closing it after a successful registration does not
+revoke the registration, because the daemon holds its own reference.
+
+``vrtd::Session`` serialises requests on a lock it holds for the whole
+exchange, so a request issued from another thread waits for the first to
+complete. The C helpers do not lock, and a connection shared between threads
+is rejected rather than serialised. See `Thread Safety`_.
+
+Incompatible changes use new opcodes. Existing opcodes continue to require
+their exact documented request layouts.
 
 Troubleshooting
 ===============

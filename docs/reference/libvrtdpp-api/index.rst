@@ -17,4 +17,5 @@ interacting with the vrtd daemon.
    bar
    bar-file
    buffer
+   dmabuf
    qdma-qpair
