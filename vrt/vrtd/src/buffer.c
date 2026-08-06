@@ -38,6 +38,7 @@
  */
 
 #include "buffer.h"
+#include "qdma_policy.h"
 #include "utils.h"
 
 #include <errno.h>
@@ -47,17 +48,6 @@
 #include <unistd.h>
 
 #include <systemd/sd-journal.h>
-
-/* QDMA queue configuration constants. */
-#define VRTD_QDMA_Q_MODE_MM 0u          /* Memory-mapped (MM) mode */
-#define VRTD_QDMA_DIR_H2C (1u << 0)     /* Host-to-Card direction */
-#define VRTD_QDMA_DIR_C2H (1u << 1)     /* Card-to-Host direction */
-/*
- * TODO: make this a vrtd.conf setting.  Index 15 is the largest QDMA descriptor
- * ring and gives the best sustained transfer speed, but it consumes more
- * host-side DMA-coherent memory per queue.
- */
-#define VRTD_QDMA_RING_SZ_IDX 15u       /* Default ring size index */
 
 /**
  * Decide how many qpairs back a buffer and which AXI-MM channel each one uses.
@@ -218,9 +208,9 @@ static int buffer_init(struct buffer *buf,
             qpair = *qpair_params;
         } else {
             qpair.mode = VRTD_QDMA_Q_MODE_MM;
-            qpair.h2c_ring_sz = VRTD_QDMA_RING_SZ_IDX;
-            qpair.c2h_ring_sz = VRTD_QDMA_RING_SZ_IDX;
-            qpair.cmpt_ring_sz = VRTD_QDMA_RING_SZ_IDX;
+            qpair.h2c_ring_sz = VRTD_QDMA_DEFAULT_RING_SIZE_INDEX;
+            qpair.c2h_ring_sz = VRTD_QDMA_DEFAULT_RING_SIZE_INDEX;
+            qpair.cmpt_ring_sz = VRTD_QDMA_DEFAULT_RING_SIZE_INDEX;
         }
         qpair.dir_mask = dir_mask;
         qpair.mm_channel = qpair_channels[i];
@@ -363,9 +353,9 @@ struct buffer *buffer_create_raw(struct slash_qdma *qdma,
         struct slash_qdma_qpair_add qpair = {0};
 
         qpair.mode = VRTD_QDMA_Q_MODE_MM;
-        qpair.h2c_ring_sz = VRTD_QDMA_RING_SZ_IDX;
-        qpair.c2h_ring_sz = VRTD_QDMA_RING_SZ_IDX;
-        qpair.cmpt_ring_sz = VRTD_QDMA_RING_SZ_IDX;
+        qpair.h2c_ring_sz = VRTD_QDMA_DEFAULT_RING_SIZE_INDEX;
+        qpair.c2h_ring_sz = VRTD_QDMA_DEFAULT_RING_SIZE_INDEX;
+        qpair.cmpt_ring_sz = VRTD_QDMA_DEFAULT_RING_SIZE_INDEX;
         qpair.dir_mask = dir_mask;
         qpair.mm_channel = qpair_channels[i];
         qpair.size = sizeof(qpair);

@@ -93,6 +93,7 @@
 #define _GNU_SOURCE
 
 #include "design_writer.h"
+#include "qdma_policy.h"
 #include "utils.h"
 
 #include <errno.h>
@@ -108,9 +109,6 @@
 
 
 /* QDMA queue pair configuration constants */
-#define VRTD_QDMA_Q_MODE_MM 0u              /* Memory-mapped (MM) mode for the QDMA queue */
-#define VRTD_QDMA_DIR_H2C (1u << 0)         /* Host-to-Card direction flag */
-#define VRTD_QDMA_DIR_C2H (1u << 1)         /* Card-to-Host direction flag (unused here) */
 #define VRTD_QDMA_RING_SZ_IDX 9u            /* Ring size index used for H2C/C2H/completion rings */
 
 /*
