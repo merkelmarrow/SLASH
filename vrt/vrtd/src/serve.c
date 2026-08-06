@@ -2446,11 +2446,13 @@ static void devices_drop_half_open(struct device_ptr_array *devices)
  * leaves the node in place.
  *
  * @param devices      The daemon's device list, with the replaced device removed.
+ * @param registry     Registry the reopened devices bind their endpoint to.
  * @param completions  Completion signal the reopened devices report through.
  * @param want         Number of devices the list held before the removal.
  * @return 0 once the list is back to @p want entries, -1 on timeout.
  */
 static int devices_reopen_after_hotplug(struct device_ptr_array *devices,
+                                        struct dmabuf_registry *registry,
                                         struct completion_signal *completions,
                                         size_t want, bool need_qdma)
 {
@@ -2461,7 +2463,7 @@ static int devices_reopen_after_hotplug(struct device_ptr_array *devices,
     }
 
     for (;;) {
-        if (devices_discover_and_open(devices, completions) == 0 &&
+        if (devices_discover_and_open(devices, registry, completions) == 0 &&
             devices->len >= want &&
             (!need_qdma || devices_all_have_qdma(devices))) {
             return 0;
@@ -2565,6 +2567,7 @@ static uint16_t client_handle_request_device_hotplug_op(
         usleep(5000000);
 
         ret = devices_discover_and_open(&client->state->devices,
+                        client->state->dmabuf_registry,
                         client->state->completions);
         if (ret != 0) {
             LOG(LOG_WARNING, "hotplug_op: failed to refresh devices after rescan");
@@ -2644,8 +2647,9 @@ static uint16_t client_handle_request_device_hotplug_op(
 
                 usleep(5000000);
 
-                ret = devices_discover_and_open(&client->state->devices,
-                        client->state->completions);
+                ret = devices_discover_and_open(
+                    &client->state->devices, client->state->dmabuf_registry,
+                    client->state->completions);
                 if (ret != 0) {
                     LOG(LOG_WARNING, "hotplug_op: failed to refresh devices after hotplug");
                 }
@@ -2706,6 +2710,7 @@ static uint16_t client_handle_request_device_hotplug_op(
         if (takes_our_nodes &&
             !(req_body->op == VRTD_DEVICE_HOTPLUG_OP_REMOVE && ret == 0)) {
             if (devices_reopen_after_hotplug(&client->state->devices,
+                                             client->state->dmabuf_registry,
                                              client->state->completions,
                                              want, had_qdma) != 0) {
                 LOG(LOG_WARNING,

@@ -41,6 +41,7 @@
 #include "allocator.h"
 #include "clock.h"
 #include "design_writer.h"
+#include "dmabuf_registry.h"
 #include "hotplug.h"
 #include "utils.h"
 
@@ -55,11 +56,24 @@
 #include <systemd/sd-journal.h>
 
 static int devices_open(struct device_ptr_array *devices, size_t pathc,
-                        char **paths, struct completion_signal *completions);
+                        char **paths, struct dmabuf_registry *dmabuf_registry,
+                        struct completion_signal *completions);
 static int device_open(struct device **d, const char *path,
+                       struct dmabuf_registry *dmabuf_registry,
                        struct completion_signal *completions);
 static bool devices_contains_path(const struct device_ptr_array *devices, const char *path);
 static int device_read_pci_info(struct device *d, struct vrtd_pci_info *out);
+
+bool device_try_open_dmabuf_import_endpoint(
+    struct device *device, struct dmabuf_registry *registry,
+    const char *qdma_path)
+{
+    if (device == NULL || registry == NULL || qdma_path == NULL)
+        return false;
+    device->dmabuf_import_endpoint =
+        dmabuf_import_endpoint_create(registry, qdma_path);
+    return device->dmabuf_import_endpoint != NULL;
+}
 
 /**
  * Open the QDMA control device paired with a control-device path.
@@ -70,19 +84,25 @@ static int device_read_pci_info(struct device *d, struct vrtd_pci_info *out);
  * @param ctl_path  Control-device path (e.g., "/dev/slash_ctl0").
  * @param out       On success, receives the open QDMA handle, or NULL if the
  *                  paired node is absent. Caller must close.
+ * @param out_path  On success, receives the QDMA node path that was opened, or
+ *                  NULL if the paired node is absent. Caller must free. The
+ *                  dma-buf import endpoint opens its own handle and so needs
+ *                  the path rather than repeating the pairing rule.
  * @return 0 on success (including absence), -1 on malformed path or open error.
  */
-static int open_paired_qdma(const char *ctl_path, struct slash_qdma **out)
+static int open_paired_qdma(const char *ctl_path, struct slash_qdma **out,
+                            char **out_path)
 {
     static const char ctl_prefix[] = "/dev/slash_ctl";
     const char *card;
 
-    if (ctl_path == NULL || out == NULL) {
+    if (ctl_path == NULL || out == NULL || out_path == NULL) {
         errno = EINVAL;
         return -1;
     }
 
     *out = NULL;
+    *out_path = NULL;
     if (strncmp(ctl_path, ctl_prefix, sizeof(ctl_prefix) - 1) != 0) {
         errno = EINVAL;
         return -1;
@@ -108,6 +128,8 @@ static int open_paired_qdma(const char *ctl_path, struct slash_qdma **out)
 
     LOG(LOG_INFO, "Paired control device %s with QDMA device %s",
         ctl_path, qdma_path);
+    *out_path = qdma_path;
+    qdma_path = NULL;
     return 0;
 }
 
@@ -124,6 +146,7 @@ static int open_paired_qdma(const char *ctl_path, struct slash_qdma **out)
  *         -1 on glob or device-open error.
  */
 int devices_discover_and_open(struct device_ptr_array *devices,
+                              struct dmabuf_registry *dmabuf_registry,
                               struct completion_signal *completions)
 {
     _cleanup_(globfree)
@@ -151,7 +174,8 @@ int devices_discover_and_open(struct device_ptr_array *devices,
 
     LOG(LOG_INFO, "Discovered %zu device(s) matching /dev/slash_ctl*", g.gl_pathc);
 
-    return devices_open(devices, g.gl_pathc, g.gl_pathv, completions);
+    return devices_open(devices, g.gl_pathc, g.gl_pathv, dmabuf_registry,
+                        completions);
 }
 
 /**
@@ -167,7 +191,8 @@ int devices_discover_and_open(struct device_ptr_array *devices,
  * @return 0 on success, -1 on error (logged).
  */
 static int devices_open(struct device_ptr_array *devices, size_t pathc,
-                        char **paths, struct completion_signal *completions)
+                        char **paths, struct dmabuf_registry *dmabuf_registry,
+                        struct completion_signal *completions)
 {
     for (size_t i = 0; i < pathc; ++i) {
         const char *path = paths[i];
@@ -179,7 +204,7 @@ static int devices_open(struct device_ptr_array *devices, size_t pathc,
         _cleanup_(cleanup_devicep)
         struct device *d = NULL;
 
-        int ret = device_open(&d, path, completions);
+        int ret = device_open(&d, path, dmabuf_registry, completions);
         PROPAGATE_ERROR_LOG(ret, LOG_ERR, "Failed to open device %s", path);
 
         ret = device_ptr_array_push_move(devices, &d);
@@ -212,6 +237,7 @@ static int devices_open(struct device_ptr_array *devices, size_t pathc,
  * @return 0 on success, -1 on error (logged).
  */
 static int device_open(struct device **out, const char *path,
+                       struct dmabuf_registry *dmabuf_registry,
                        struct completion_signal *completions)
 {
     PROPAGATE_ERROR_NULL_LOG(out, LOG_ERR, "Internal error: bad call of device_open: null out");
@@ -225,6 +251,7 @@ static int device_open(struct device **out, const char *path,
     d->jtag = false;
 
     d->path = strdup(path);
+    d->dmabuf_registry = dmabuf_registry;
     d->completions = completions;
     PROPAGATE_ERROR_NULL_STDC_LOG(d->path, LOG_ERR, "Failed to allocate memory for device data");
 
@@ -255,11 +282,22 @@ static int device_open(struct device **out, const char *path,
             );
         }
 
-        int qdma_ret = open_paired_qdma(path, &d->qdma);
+        _cleanup_(cleanup_free)
+        char *qdma_path = NULL;
+        int qdma_ret = open_paired_qdma(path, &d->qdma, &qdma_path);
         if (qdma_ret != 0) {
             LOG(LOG_WARNING, "Error opening QDMA device paired with %s: %m",
                 d->path);
         } else if (d->qdma != NULL) {
+            if (dmabuf_registry != NULL) {
+                if (!device_try_open_dmabuf_import_endpoint(
+                        d, dmabuf_registry, qdma_path))
+                    LOG(LOG_WARNING,
+                        "Dma-buf registration unavailable for %s: %m",
+                        d->path);
+                else
+                    LOG(LOG_INFO, "Dma-buf transfer qpair bound for %s", d->path);
+            }
             /* QDMA available -- create the design writer for bitstream programming. */
             d->design_writer = design_writer_create(d->qdma, completions);
             PROPAGATE_ERROR_NULL_STDC_LOG(d->design_writer, LOG_ERR, "Error creating design writer for %s", d->path);
@@ -405,6 +443,10 @@ void cleanup_device(struct device *d)
 
     LOG(LOG_DEBUG, "Cleaning up device %s", d->path ? d->path : "(unknown)");
 
+    if (d->dmabuf_registry != NULL &&
+        dmabuf_registry_prepare_device_removal(d->dmabuf_registry, d) != 0)
+        LOG(LOG_WARNING, "Could not release dma-buf transfer qpair for %s: %m", d->path ? d->path : "(unknown)");
+
     buffer_ptr_array_free(&d->buffers);
 
     if (d->design_writer != NULL) {
@@ -422,6 +464,8 @@ void cleanup_device(struct device *d)
         d->clock_driver = NULL;
     }
 
+    dmabuf_import_endpoint_put(d->dmabuf_import_endpoint);
+    d->dmabuf_import_endpoint = NULL;
     if (d->qdma != NULL) {
         if (slash_qdma_close(d->qdma) != 0) {
             LOG(
@@ -469,6 +513,5 @@ void cleanup_device(struct device *d)
 
     free(d->path);
     d->path = NULL;
-
     free(d);
 }

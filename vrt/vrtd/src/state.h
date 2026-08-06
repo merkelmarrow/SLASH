@@ -30,6 +30,7 @@
 #include "serve.h"
 
 struct flash_worker;
+struct dmabuf_registry;
 
 /**
  * @brief Service accounting for the handler that retires asynchronous work.
@@ -65,6 +66,7 @@ struct vrtd {
     uint64_t next_conn_id;
 
     struct device_ptr_array devices;
+    struct dmabuf_registry *dmabuf_registry;
 
     /**
      * @brief Wakeup raised by every worker thread that finishes a job

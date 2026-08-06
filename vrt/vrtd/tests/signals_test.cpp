@@ -23,6 +23,7 @@
 #include "test_helpers.hpp"
 
 extern "C" {
+#include "dmabuf_registry.h"
 #include "signals.h"
 #include "state.h"
 }
@@ -40,9 +41,23 @@ class ReloadConfigTest : public testing::Test {
         /* A section header inih cannot close, so the parse fails on the file
          * rather than on anything the daemon does with it. */
         bad_ = writeTempFile(dir_, "bad.conf", "[role:probe\n");
+
+        /* A reload also applies the new quotas to the live registry, so it
+         * needs one to apply them to. */
+        dmabuf_registry_limits limits{};
+        limits.max_session_registrations = VRTD_DMABUF_MAX_REGISTRATIONS;
+        limits.max_session_bytes = UINT64_MAX;
+        limits.max_user_registrations = VRTD_DMABUF_MAX_REGISTRATIONS;
+        limits.max_user_bytes = UINT64_MAX;
+        state_.dmabuf_registry = dmabuf_registry_create(nullptr, &limits);
+        ASSERT_NE(state_.dmabuf_registry, nullptr);
     }
 
     void TearDown() override {
+        if (state_.dmabuf_registry != nullptr) {
+            EXPECT_EQ(cleanup_dmabuf_registry(state_.dmabuf_registry), 0);
+            state_.dmabuf_registry = nullptr;
+        }
         cleanup_config(state_.config);
         state_.config = nullptr;
         client_ptr_array_free(&state_.clients);

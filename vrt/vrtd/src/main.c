@@ -48,6 +48,7 @@
 #include "flash_worker.h"
 #include "signals.h"
 #include "hotplug.h"
+#include "dmabuf_registry.h"
 
 static void log_startup(void);
 static int configure_watchdog(sd_event *ev);
@@ -84,7 +85,22 @@ int main(void)
         exit(EXIT_FAILURE);
     }
 
-    ret = devices_discover_and_open(&state.devices, state.completions);
+    struct dmabuf_registry_limits dmabuf_limits = {
+        .max_session_registrations =
+            state.config->dmabuf_max_session_registrations,
+        .max_session_bytes = state.config->dmabuf_max_session_bytes,
+        .max_user_registrations = state.config->dmabuf_max_user_registrations,
+        .max_user_bytes = state.config->dmabuf_max_user_bytes,
+    };
+    state.dmabuf_registry = dmabuf_registry_create(NULL, &dmabuf_limits);
+    if (state.dmabuf_registry == NULL) {
+        LOG(LOG_CRIT, "Failed to create dma-buf registry");
+        exit(EXIT_FAILURE);
+    }
+    dmabuf_registry_set_completion(state.dmabuf_registry, state.completions);
+
+    ret = devices_discover_and_open(&state.devices, state.dmabuf_registry,
+                                    state.completions);
     if (ret == -1) {
         LOG(LOG_CRIT, "Failed to load devices");
         exit(EXIT_FAILURE);
@@ -167,6 +183,25 @@ int main(void)
     state.flash_worker = NULL;
     client_ptr_array_free(&state.clients);
     device_ptr_array_free(&state.devices);
+    for (unsigned int attempt = 0; attempt < 3; attempt++) {
+        if (cleanup_dmabuf_registry(state.dmabuf_registry) == 0) {
+            state.dmabuf_registry = NULL;
+            break;
+        }
+        if (errno != EAGAIN) {
+            LOG(LOG_WARNING,
+                "Could not fully drain dma-buf registry during shutdown: %m");
+            state.dmabuf_registry = NULL;
+            break;
+        }
+        if (attempt == 2) {
+            LOG(LOG_WARNING,
+                "Could not schedule dma-buf cleanup during shutdown after %u attempts",
+                attempt + 1);
+            break;
+        }
+        dmabuf_registry_maintain(state.dmabuf_registry);
+    }
     cleanup_config(state.config);
     state.config = NULL;
     uint64_array_free(&state.deferred_buffer_cleanup_conn_ids);
@@ -175,7 +210,10 @@ int main(void)
      * Stop watching the eventfd before closing it.  Releasing the signal is
      * safe only once every thread that can raise has been joined, which the
      * flash worker and device teardown above between them do.  Clients go
-     * before devices because they point at them.
+     * before devices because they point at them.  A registry teardown that
+     * timed out leaves jobs running which still hold the signal, so dropping
+     * the daemon's reference here closes the eventfd only once the last of
+     * them is done with it.
      */
     (void) sd_event_source_disable_unrefp(&state.completion_source);
     cleanup_completion_signal(state.completions);

@@ -49,6 +49,7 @@
 
 #include "state.h"
 #include "config.h"
+#include "dmabuf_registry.h"
 #include "utils.h"
 
 /**
@@ -112,6 +113,17 @@ int reload_config(struct vrtd *state)
     struct config *new_config = NULL;
     int ret = config_load(&new_config);
     PROPAGATE_ERROR(ret);
+
+    ret = dmabuf_registry_update_quotas(
+        state->dmabuf_registry,
+        new_config->dmabuf_max_session_registrations,
+        new_config->dmabuf_max_session_bytes,
+        new_config->dmabuf_max_user_registrations,
+        new_config->dmabuf_max_user_bytes);
+    if (ret != 0) {
+        cleanup_config(new_config);
+        return -1;
+    }
 
     for (size_t i = 0; i < state->clients.len; i++) {
         struct client *client = state->clients.d[i];

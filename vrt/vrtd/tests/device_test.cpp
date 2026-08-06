@@ -36,6 +36,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <sys/mman.h>
 
 extern "C" {
 #include <slash/ctldev.h>
@@ -45,6 +46,7 @@ extern "C" {
 #include "buffer.h"
 #include "design_writer.h"
 #include "device.h"
+#include "dmabuf_registry.h"
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -161,11 +163,64 @@ TEST(DeviceCleanupTest, CleanupWithBuffers) {
     cleanup_device(d);
 }
 
+TEST(DeviceCleanupTest, CleanupRevokesLiveDmabufRegistration) {
+    struct dmabuf_registry *registry = dmabuf_registry_create(nullptr, nullptr);
+    ASSERT_NE(registry, nullptr);
+    struct device *d = alloc_mock_device();
+    ASSERT_NE(d, nullptr);
+    d->qdma = slash_qdma_open("@mock");
+    ASSERT_NE(d->qdma, nullptr);
+    d->dmabuf_registry = registry;
+    d->dmabuf_import_endpoint =
+        dmabuf_import_endpoint_create(registry, "@mock");
+    ASSERT_NE(d->dmabuf_import_endpoint, nullptr);
+    int exportFd = memfd_create("device_dmabuf", MFD_CLOEXEC);
+    ASSERT_GE(exportFd, 0);
+    ASSERT_EQ(ftruncate(exportFd, 4096), 0);
+    struct vrtd_resp_dmabuf_register response{};
+    struct dmabuf_registry_ticket ticket{};
+    int importFd = fcntl(exportFd, F_DUPFD_CLOEXEC, 0);
+    ASSERT_GE(importFd, 0);
+    ASSERT_EQ(dmabuf_registry_register_start(
+                  registry, d, 1, 1000, importFd, 0, 4096, &ticket),
+              VRTD_RET_OK);
+    bool done = false;
+    for (int i = 0; i < 10000 && !done; i++) {
+        ASSERT_EQ(dmabuf_registry_register_poll(
+                      registry, 1, ticket, &done, &response), VRTD_RET_OK);
+        sched_yield();
+    }
+    ASSERT_TRUE(done);
+
+    close(exportFd);
+    cleanup_device(d);
+
+    EXPECT_EQ(registry->slots[response.registration_token.handle].state,
+              DMABUF_REGISTRATION_FREE);
+    cleanup_dmabuf_registry(registry);
+}
+
+TEST(DeviceDmabufEndpointTest, FailureLeavesDeviceUsable) {
+    struct dmabuf_registry *registry = dmabuf_registry_create(nullptr, nullptr);
+    ASSERT_NE(registry, nullptr);
+    struct device device{};
+    device.qdma = slash_qdma_open("@mock");
+    ASSERT_NE(device.qdma, nullptr);
+
+    EXPECT_FALSE(device_try_open_dmabuf_import_endpoint(
+        &device, registry, "/definitely/missing/slash_qdma"));
+    EXPECT_NE(device.qdma, nullptr);
+    EXPECT_EQ(device.dmabuf_import_endpoint, nullptr);
+
+    slash_qdma_close(device.qdma);
+    cleanup_dmabuf_registry(registry);
+}
+
 // ─── devices_discover_and_open() — real hardware only ────────────────────────
 
 TEST(DeviceDiscoveryTest, DiscoverAndOpen) {
     struct device_ptr_array devices = device_ptr_array_init();
-    int ret = devices_discover_and_open(&devices, nullptr);
+    int ret = devices_discover_and_open(&devices, nullptr, nullptr);
 
     if (devices.len == 0) {
         device_ptr_array_free(&devices);

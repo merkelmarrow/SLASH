@@ -47,6 +47,7 @@
 struct design_writer;
 struct clock_driver;
 struct device_memory_map;
+struct dmabuf_registry;
 struct dmabuf_import_endpoint;
 
 /**
@@ -63,9 +64,14 @@ struct device {
     struct slash_ctldev *ctl;
     /** @brief libslash QDMA subsystem handle for DMA queue management (owning). */
     struct slash_qdma *qdma;
-    /** @brief Wakeup this device's workers raise on completion (non-owning).
-     *  Daemon-wide state, kept here so that a reset which frees the device can
-     *  pass it back to devices_discover_and_open(). */
+    /*
+     * The next two are daemon-wide singletons, copied onto each device because
+     * a reset frees the device and rediscovers it, and the reset path has no
+     * other route to values it must pass to devices_discover_and_open().
+     */
+    /** @brief Global dma-buf registry (non-owning). */
+    struct dmabuf_registry *dmabuf_registry;
+    /** @brief Wakeup this device's workers raise on completion (non-owning). */
     struct completion_signal *completions;
     /** @brief Optional QDMA endpoint retained by asynchronous dma-buf imports. */
     struct dmabuf_import_endpoint *dmabuf_import_endpoint;
@@ -120,10 +126,15 @@ DECLARE_OWNING_PTR_ARRAY(device_ptr_array, struct device *, cleanup_device);
  *
  * @param[out] devices Array to populate with discovered device pointers.
  *                     The array takes ownership of all allocated devices.
+ * @param dmabuf_registry Registry the discovered devices register against (may be NULL).
  * @param completions Signal the devices' workers raise on completion (may be NULL).
  * @return 0 on success, -1 on error (partially discovered devices are cleaned up).
  */
 int devices_discover_and_open(struct device_ptr_array *devices,
+                              struct dmabuf_registry *dmabuf_registry,
                               struct completion_signal *completions);
+bool device_try_open_dmabuf_import_endpoint(
+    struct device *device, struct dmabuf_registry *registry,
+    const char *qdma_path);
 
 #endif // VRTD_DEVICE_H

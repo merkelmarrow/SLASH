@@ -1394,6 +1394,43 @@ TEST_F(RegistryTimeoutTest, DeviceRevocationAbandonsBlockedImport)
     EXPECT_EQ(registry_->slots[0].state, DMABUF_REGISTRATION_ABANDONED);
 }
 
+TEST_F(RegistryTimeoutTest, DeviceCleanupWhileImportBlockedRetainsEndpointLifetime)
+{
+    auto* target = static_cast<device*>(calloc(1, sizeof(device)));
+    ASSERT_NE(target, nullptr);
+    target->path = strdup("@ephemeral");
+    target->buffers = buffer_ptr_array_init();
+    target->dmabuf_registry = registry_;
+    target->dmabuf_import_endpoint =
+        dmabuf_import_endpoint_create(registry_, "@ephemeral");
+    ASSERT_NE(target->dmabuf_import_endpoint, nullptr);
+    int closesBefore = backend_.qdmaCloseCalls.load();
+
+    backend_.blockImport = true;
+    ASSERT_EQ(start(1, 0, 4096, target), VRTD_RET_OK);
+    waitForBackend([this] { return backend_.importEntered; },
+                   "device cleanup import did not enter backend");
+
+    cleanup_device(target);
+    EXPECT_EQ(backend_.qdmaCloseCalls.load(), closesBefore);
+
+    {
+        std::lock_guard lock(backend_.mutex);
+        backend_.allowImport = true;
+    }
+    backend_.condition.notify_all();
+    waitForBackend([this] {
+        return backend_.activeImports.load() == 0;
+    }, "device cleanup import did not finish");
+    auto end = deadline();
+    while (backend_.qdmaCloseCalls.load() == closesBefore &&
+           std::chrono::steady_clock::now() < end) {
+        dmabuf_registry_maintain(registry_);
+        sched_yield();
+    }
+    EXPECT_EQ(backend_.qdmaCloseCalls.load(), closesBefore + 1);
+}
+
 TEST_F(RegistryTest, DeviceRemovalBarrierDrainsLiveRegistration)
 {
     ASSERT_EQ(start(1, 0, 4096, &device_), VRTD_RET_OK);
