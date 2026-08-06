@@ -197,6 +197,40 @@ static inline uint64_t bit_ceil_u64(uint64_t n) {
       __auto_type _b = (b); \
      _a < _b ? _a : _b; })
 
+/**
+ * @brief Read the monotonic clock.
+ *
+ * CLOCK_MONOTONIC is always supported and the argument is always valid, so
+ * there is no failure for a caller to handle.
+ *
+ * @param now Filled in with the current time.
+ */
+static inline void monotonic_now(struct timespec *now)
+{
+    (void) clock_gettime(CLOCK_MONOTONIC, now);
+}
+
+/**
+ * @brief Build a monotonic deadline a given number of milliseconds ahead.
+ *
+ * Condition variables waited on with a deadline must be created against
+ * CLOCK_MONOTONIC for this to mean what it says.
+ *
+ * @param deadline   Filled in with the deadline.
+ * @param timeout_ms How far ahead of now the deadline sits.
+ */
+static inline void deadline_after_ms(struct timespec *deadline,
+                                     uint32_t timeout_ms)
+{
+    monotonic_now(deadline);
+    deadline->tv_sec += timeout_ms / 1000;
+    deadline->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec++;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
+
 /** @brief Number of elements in a statically-sized array. */
 #define SIZEOF_ARRAY(X) (sizeof(X) / sizeof(X[0]))
 

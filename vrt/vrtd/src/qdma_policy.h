@@ -26,5 +26,7 @@
 #define VRTD_QDMA_DIR_C2H (1u << 1)
 /* Largest ring for sustained throughput. Make configurable if memory matters. */
 #define VRTD_QDMA_DEFAULT_RING_SIZE_INDEX 15u
+/* Imported buffers use one deterministic broker queue on the first MM channel. */
+#define VRTD_QDMA_DMABUF_CHANNEL SLASH_QDMA_MM_CHANNEL_0
 
 #endif /* VRTD_QDMA_POLICY_H */
