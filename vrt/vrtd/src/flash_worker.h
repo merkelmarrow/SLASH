@@ -83,8 +83,8 @@ struct flash_worker *flash_worker_create(struct completion_signal *completion);
  * it.  Only one job may be in flight at a time.
  *
  * @param worker       The flash worker instance.
- * @param device       The device to program (non-owning; must remain valid
- *                     until the job completes -- the reset step consumes it).
+ * @param device       The device to program. The event loop keeps it valid
+ *                     while the worker owns the device list.
  * @param devices      The daemon's tracked device array (non-owning).
  * @param input_fd     Open file descriptor of the PDI to program.
  * @param boot_device  AMI boot-device selector.
@@ -112,8 +112,8 @@ int flash_worker_submit_async(
  * programming a PDI first.  Only one job may be in flight at a time.
  *
  * @param worker        The flash worker instance.
- * @param device        The device to reset (non-owning; consumed by the reset
- *                      step when removed from @p devices).
+ * @param device        The device to reset. The event loop keeps it valid
+ *                      while the worker owns the device list.
  * @param devices       The daemon's tracked device array (non-owning).
  * @param partition     Flash partition to select and boot.
  * @param owner_conn_id Client connection ID that owns this job.

@@ -45,6 +45,8 @@
 #define _GNU_SOURCE
 
 #include "flash_worker.h"
+#include "device.h"
+#include "dmabuf_registry.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -207,6 +209,31 @@ static void cleanup_close_fd(int *fdp)
     *fdp = -1;
 }
 
+struct flash_dmabuf_cleanup {
+    struct dmabuf_registry *registry;
+    struct dmabuf_import_endpoint *endpoint;
+    struct device_ptr_array *devices;
+};
+
+static void cleanup_flash_dmabuf_quiescence(void *arg)
+{
+    struct flash_dmabuf_cleanup *cleanup = arg;
+
+    if (cleanup->registry != NULL && cleanup->endpoint != NULL) {
+        for (size_t i = 0; i < cleanup->devices->len; i++) {
+            struct device *device = cleanup->devices->d[i];
+
+            if (device != NULL &&
+                device->dmabuf_import_endpoint == cleanup->endpoint) {
+                dmabuf_registry_cancel_device_removal(
+                    cleanup->registry, device);
+                break;
+            }
+        }
+    }
+    dmabuf_import_endpoint_put(cleanup->endpoint);
+}
+
 /**
  * Worker thread entry point.
  *
@@ -237,14 +264,36 @@ static void *flash_worker_thread(void *arg)
         int input_fd = worker->input_fd;
         struct device *device = worker->device;
         struct device_ptr_array *devices = worker->devices;
+        struct dmabuf_registry *dmabuf_registry = device->dmabuf_registry;
         uint8_t boot_device = worker->boot_device;
         uint32_t partition = worker->partition;
         worker->queued = false;
         (void) pthread_mutex_unlock(&worker->mutex);
 
         uint16_t result = VRTD_RET_INTERNAL_ERROR;
+        if (device->dmabuf_import_endpoint != NULL)
+            dmabuf_import_endpoint_get(device->dmabuf_import_endpoint);
+        struct flash_dmabuf_cleanup dmabuf_cleanup = {
+            .registry = dmabuf_registry,
+            .endpoint = device->dmabuf_import_endpoint,
+            .devices = devices,
+        };
 
         (void) pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+        pthread_cleanup_push(
+            cleanup_flash_dmabuf_quiescence, &dmabuf_cleanup);
+        if (device->dmabuf_registry != NULL &&
+            dmabuf_registry_prepare_device_removal(
+                device->dmabuf_registry, device) != 0) {
+            LOG(LOG_NOTICE,
+                "Dma-buf cleanup is still active for device reset");
+            result = VRTD_RET_BUSY;
+            if (input_fd >= 0) {
+                (void) close(input_fd);
+                input_fd = -1;
+            }
+            goto finish_job;
+        }
         switch (job_kind) {
         case FLASH_WORKER_JOB_PROGRAM:
             LOG(LOG_INFO, "Cfgmem program starting on worker thread");
@@ -281,6 +330,8 @@ static void *flash_worker_thread(void *arg)
             LOG(LOG_ERR, "Flash worker woke with no valid job kind");
             break;
         }
+finish_job:
+        pthread_cleanup_pop(1);
         (void) pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
 
         (void) pthread_mutex_lock(&worker->mutex);

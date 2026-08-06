@@ -2587,6 +2587,13 @@ static int devices_reopen_after_hotplug(struct device_ptr_array *devices,
     }
 }
 
+static void cleanup_hotplug_dmabuf(struct device **device)
+{
+    if (*device != NULL)
+        dmabuf_registry_cancel_device_removal(
+            (*device)->dmabuf_registry, *device);
+}
+
 /**
  * Handles VRTD_REQ_DEVICE_HOTPLUG_OP -- performs a PCIe hotplug operation.
  *
@@ -2692,6 +2699,26 @@ static uint16_t client_handle_request_device_hotplug_op(
     if (!hotplug_request_valid(req_body->op, req_body->function))
         return VRTD_RET_INVALID_ARGUMENT;
 
+    _cleanup_(cleanup_hotplug_dmabuf) struct device *prepared_device = NULL;
+    bool qdma_destructive =
+        req_body->op == VRTD_DEVICE_HOTPLUG_OP_REMOVE ||
+        hotplug_requires_device_rebuild(req_body->op, req_body->function) ||
+        (req_body->op == VRTD_DEVICE_HOTPLUG_OP_HOTPLUG &&
+         req_body->function == VRTD_DEVICE_HOTPLUG_FUNCTION_ALL);
+    if (qdma_destructive && d->dmabuf_import_endpoint != NULL) {
+        if (dmabuf_registry_device_has_registrations(
+            d->dmabuf_registry, d)) {
+            LOG(LOG_WARNING,
+                "hotplug_op: dma-buf registrations are active for %s",
+                device_bdf);
+            return VRTD_RET_BUSY;
+        }
+        if (dmabuf_registry_prepare_device_removal(
+            d->dmabuf_registry, d) != 0)
+            return VRTD_RET_BUSY;
+        prepared_device = d;
+    }
+
     switch (req_body->op) {
     case VRTD_DEVICE_HOTPLUG_OP_REMOVE:
     case VRTD_DEVICE_HOTPLUG_OP_TOGGLE_SBR:
@@ -2700,6 +2727,7 @@ static uint16_t client_handle_request_device_hotplug_op(
             /* Drop the device before removing anything. The kernel frees each
              * function's character device as the function goes away, and a
              * descriptor still open at that point faults on close. */
+            prepared_device = NULL;
             device_ptr_array_rm_by_reference(&client->state->devices, d);
             d = NULL;
 
@@ -2766,6 +2794,7 @@ static uint16_t client_handle_request_device_hotplug_op(
         size_t want = client->state->devices.len;
         const bool had_qdma = d->qdma != NULL;
         if (takes_our_nodes) {
+            prepared_device = NULL;
             device_ptr_array_rm_by_reference(&client->state->devices, d);
             d = NULL;
         }
@@ -2774,6 +2803,7 @@ static uint16_t client_handle_request_device_hotplug_op(
         case VRTD_DEVICE_HOTPLUG_OP_REMOVE:
             ret = slash_hotplug_remove(g_hotplug, pf_bdf);
             if (ret == 0 && d != NULL) {
+                prepared_device = NULL;
                 device_ptr_array_rm_by_reference(&client->state->devices, d);
                 d = NULL;
             }
