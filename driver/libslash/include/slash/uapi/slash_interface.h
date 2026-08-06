@@ -307,7 +307,7 @@ enum slash_qdma_transfer_hint {
  * mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, buf_fd, 0) to obtain
  * a CPU pointer, and passes @buf_fd in struct slash_qdma_subxfer to move data.
  * The pages stay alive as long as either the fd or any mapping exists, and the
- * DMA mapping is torn down once both are gone and no transfer is in flight.
+ * DMA mapping is torn down on device removal or final close.
  *
  * The buffer is bound to the QDMA device of the fd it is created on (control
  * fd or queue-pair fd); transfers must use a queue-pair fd of the same device.
@@ -357,7 +357,8 @@ struct slash_qdma_subxfer {
  * kernel submits all \@count sub-transfers and waits for completion, running
  * those that target distinct queue pairs concurrently (so a single syscall can
  * drive both NoC channels in parallel).  The total number of bytes transferred
- * across all sub-transfers is returned as the ioctl return value.
+ * across all sub-transfers is returned as the ioctl return value.  Userspace
+ * must not access pages covered by an in-flight sub-transfer.
  */
 struct slash_qdma_transfer {
     __u32 size;        /**< Struct size for ABI versioning. */

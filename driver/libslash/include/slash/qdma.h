@@ -185,7 +185,8 @@ int slash_qdma_qpair_get_fd_multi(struct slash_qdma *qdma, const uint32_t *qids,
  * Created by slash_qdma_buffer_create() / slash_qdma_qpair_buffer_create() and
  * released by slash_qdma_buffer_destroy().  @addr is an mmap of the kernel
  * buffer fd; write/read it from the CPU and move it with the transfer helpers,
- * passing @fd as the sub-transfer's buf_fd.
+ * passing @fd as the sub-transfer's buf_fd.  Do not access pages covered by
+ * an in-flight transfer until that transfer completes.
  */
 struct slash_qdma_buffer {
     int fd;                                 /**< Buffer fd (close via destroy). */

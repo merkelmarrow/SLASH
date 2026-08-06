@@ -806,7 +806,9 @@ The returned fd:
 
 - is ``mmap``-able (full length, offset 0, ``MAP_SHARED``) for CPU access to the buffer;
 - releases the buffer when it (and any mapping) is closed — there is no explicit unregister ioctl;
-- keeps its pages (and DMA mapping) alive as long as either the fd or any mapping exists.
+- keeps its pages alive while the fd or a mapping exists and tears down the DMA mapping on PCI removal.
+
+Applications must not access pages covered by an in-flight transfer until it completes.
 
 ``transfer_hint`` is advisory and tells userspace which queue topology the kernel expects to be
 best for this buffer on the current hardware. Current SLASH hardware returns
@@ -836,8 +838,8 @@ traffic on a single queue.
 
 - the ``ioctl()`` return value is the new buffer fd (``>= 0``)
 - ``granule`` is the per-descriptor page size (4 KiB); ``transfer_hint`` is an advisory topology hint
-- the pages stay allocated and DMA-mapped until the fd and all mappings are closed and no transfer
-  is in flight
+- the pages stay allocated until the fd and all mappings close while the DMA mapping ends earlier
+  on PCI removal
 
 **Return values:**
 
