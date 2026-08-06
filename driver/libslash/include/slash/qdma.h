@@ -60,17 +60,8 @@
 extern "C" {
 #endif /* __cplusplus */
 
-/**
- * @brief Handle to an open QDMA device.
- *
- * \@priv is NULL for real hardware handles.  When slash_qdma_open() is
- * called with "\@mock", it points to an internal slash_qdma_mock context;
- * callers should treat it as opaque.
- */
-struct slash_qdma {
-    int fd;     /**< File descriptor for the QDMA character device (-1 in mock mode). */
-    void *priv; /**< Opaque mock context, or NULL for real hardware. */
-};
+/** @brief Opaque handle to an open QDMA device. */
+struct slash_qdma;
 
 /**
  * @brief Open a QDMA device.

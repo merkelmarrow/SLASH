@@ -28,6 +28,7 @@
 
 extern "C" {
 #include <slash/qdma.h>
+#include "qdma_internal.h"
 }
 
 static constexpr const char *REAL_QDMA_PATH = "/dev/slash_qdma_ctl0";

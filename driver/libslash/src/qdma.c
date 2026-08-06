@@ -29,6 +29,7 @@
 
 #include <slash/qdma.h>
 
+#include "qdma_internal.h"
 #include "qdma_mock.h"
 
 #include <errno.h>

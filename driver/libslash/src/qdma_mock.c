@@ -27,6 +27,7 @@
 #define _GNU_SOURCE
 
 #include "qdma_mock.h"
+#include "qdma_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
