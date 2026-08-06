@@ -47,6 +47,7 @@
 struct design_writer;
 struct clock_driver;
 struct device_memory_map;
+struct dmabuf_import_endpoint;
 
 /**
  * @brief Represents a single discovered SLASH FPGA device.
@@ -66,6 +67,8 @@ struct device {
      *  Daemon-wide state, kept here so that a reset which frees the device can
      *  pass it back to devices_discover_and_open(). */
     struct completion_signal *completions;
+    /** @brief Optional QDMA endpoint retained by asynchronous dma-buf imports. */
+    struct dmabuf_import_endpoint *dmabuf_import_endpoint;
     /** @brief BAR metadata (size, flags, physical address) for each of the 6 PCI BARs.
      *  NULL if the BAR is not present or not mapped. Owning pointers. */
     struct slash_ioctl_bar_info *bar_info[6];
