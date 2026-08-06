@@ -433,9 +433,14 @@ The qpair fd does **not** support ``read``, ``write``, ``pread``, ``pwrite``, ``
 ``SLASH_QDMA_IOCTL_BUF_CREATE`` **are** mappable with ``mmap`` (full length,
 offset 0).
 
-All transfers are synchronous and block until the transfer completes or times out. The timeout is
-**10 seconds**; after expiry the call returns ``-ETIME``. Partial transfers are possible; the
-return value is the number of bytes transferred, and the file position is advanced accordingly.
+Transfer ioctls block uninterruptibly until completion and do not time out. This is because
+libqdma's timeout mechanism is unsafe.
+
+See `Xilinx/dma_ip_drivers issue 401 <https://github.com/Xilinx/dma_ip_drivers/issues/401>`_.
+
+The optional ``io_uring`` command remains asynchronous.
+
+Owned buffers may complete partially and return the number of bytes transferred.
 
 The buffer offset must be aligned to the buffer's page granule.  The transfer
 length is an exact byte count: it must be non-zero and may end within the final
@@ -469,8 +474,6 @@ The following errno values can be returned by ``read()`` and ``write()`` on the 
      - SGL allocation failure
    * - ``-EFAULT``
      - ``get_user_pages_fast`` returned fewer pages than needed (bad userspace buffer)
-   * - ``-ETIME``
-     - 10-second DMA timeout
    * - Other libqdma errors
      - Propagated from ``qdma_request_submit()``
 
