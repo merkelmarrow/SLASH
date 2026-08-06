@@ -210,6 +210,22 @@ TEST_F(qdma, qpair_lifecycle)
 	self->qpair_added = 0;
 }
 
+TEST_F(qdma, duplicate_start_stop_remain_retryable)
+{
+	bring_up_qpair(_metadata, self, 0x1);
+
+	ASSERT_EQ(0, slash_qpair_op(self->ctl_fd, self->qid,
+					SLASH_QDMA_QUEUE_OP_START));
+	ASSERT_EQ(0, slash_qpair_op(self->ctl_fd, self->qid,
+					SLASH_QDMA_QUEUE_OP_STOP));
+	self->qpair_started = 0;
+	ASSERT_EQ(0, slash_qpair_op(self->ctl_fd, self->qid,
+					SLASH_QDMA_QUEUE_OP_STOP));
+	ASSERT_EQ(0, slash_qpair_op(self->ctl_fd, self->qid,
+					SLASH_QDMA_QUEUE_OP_START));
+	self->qpair_started = 1;
+}
+
 TEST_F(qdma, write_read_verify)
 {
 	uint64_t dma_addr = get_dma_addr();
@@ -618,8 +634,10 @@ TEST_F(qdma, io_multiple_fds_same_qpair)
 	close(io_fd_b);
 }
 
-TEST_F(qdma, io_fd_outlives_qpair_del)
+TEST_F(qdma, io_fd_remains_revoked_after_qpair_reuse)
 {
+	uint32_t deleted_qid;
+	int replacement_fd;
 	int buf_fd;
 	long ret;
 
@@ -629,18 +647,36 @@ TEST_F(qdma, io_fd_outlives_qpair_del)
 	ASSERT_GE(buf_fd, 0);
 
 	/* DEL the qpair while io_fd is still open. */
+	deleted_qid = self->qid;
 	ASSERT_EQ(0, slash_qpair_op(self->ctl_fd, self->qid,
 								SLASH_QDMA_QUEUE_OP_DEL));
 	self->qpair_added = 0;
 	self->qpair_started = 0;
 
-	/*
-	 * fd is still valid but the qpair's HW queues are gone.  The spec does
-	 * not name a specific errno, so we only assert the call fails.
-	 */
 	ret = qdma_buf_transfer(self->io_fd, buf_fd, 0, SLASH_TEST_HBM_BASE,
 				TRANSFER_SIZE, SLASH_QDMA_XFER_H2C);
 	EXPECT_EQ(-1, ret);
+	EXPECT_EQ(ENODEV, errno);
+
+	ASSERT_EQ(0, slash_qpair_add(self->ctl_fd, 0, 0x3, &self->qid));
+	self->qpair_added = 1;
+	ASSERT_EQ(deleted_qid, self->qid);
+	ASSERT_EQ(0, slash_qpair_op(self->ctl_fd, self->qid,
+								SLASH_QDMA_QUEUE_OP_START));
+	self->qpair_started = 1;
+
+	ret = qdma_buf_transfer(self->io_fd, buf_fd, 0, SLASH_TEST_HBM_BASE,
+				TRANSFER_SIZE, SLASH_QDMA_XFER_H2C);
+	EXPECT_EQ(-1, ret);
+	EXPECT_EQ(ENODEV, errno);
+
+	replacement_fd = slash_qpair_get_fd(self->ctl_fd, self->qid, O_CLOEXEC);
+	ASSERT_GE(replacement_fd, 0);
+	EXPECT_EQ(TRANSFER_SIZE,
+		  qdma_buf_transfer(replacement_fd, buf_fd, 0,
+				    SLASH_TEST_HBM_BASE, TRANSFER_SIZE,
+				    SLASH_QDMA_XFER_H2C));
+	close(replacement_fd);
 
 	close(buf_fd);
 	/* close(io_fd) happens in fixture teardown — must not crash. */
