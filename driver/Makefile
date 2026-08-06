@@ -51,8 +51,9 @@ LIBQDMA_PATCH_DIR := patches
 
 SLASH_QDMA_OP_DEBUG ?= 0
 
-# Per-transfer timing instrumentation. Set to 1 to emit one dmesg line per
-# DMA transfer breaking down the kernel phases. Default off (zero overhead).
+# Per-transfer timing instrumentation, kept in step with the userspace knob of
+# the same name. The driver has no implementation behind it, so setting this
+# changes nothing here. See slash_qdma.c for why.
 SLASH_QDMA_TIMING ?= 0
 
 # Kcompat feature flags. Defaults are "n"; the all: recipe runs

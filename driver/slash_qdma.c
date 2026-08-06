@@ -230,10 +230,11 @@ static inline const void *slash_qdma_uring_cmd_payload(struct io_uring_cmd *cmd)
 /*
  * Per-transfer timing instrumentation (compile-time flag).
  *
- * Retained for parity with the userspace SLASH_QDMA_TIMING knob.  With the
- * kernel-owned buffer model all the expensive setup (page allocation, SGL
- * build, DMA mapping) happens once at SLASH_QDMA_IOCTL_BUF_CREATE time, so the
- * steady-state transfer cost is dominated by the libqdma submit/completion.
+ * Retained for parity with the userspace SLASH_QDMA_TIMING knob, with no
+ * driver-side implementation. With the kernel-owned buffer model the expensive
+ * setup (page allocation, SGL build, DMA mapping) happens once at
+ * SLASH_QDMA_IOCTL_BUF_CREATE time, so there is no per-transfer breakdown left
+ * in here worth reporting.
  */
 #ifndef SLASH_QDMA_TIMING
 #define SLASH_QDMA_TIMING 0

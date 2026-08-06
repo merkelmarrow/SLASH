@@ -468,7 +468,7 @@ fd or thread) are serialized by the kernel and execute one at a time; for parall
 additional qpairs via ``QPAIR_ADD``. See the `Concurrency Model`_ section for the full safety
 contract and its current testing caveat.
 
-The following errno values can be returned by ``read()`` and ``write()`` on the I/O fd:
+The following values can be returned by ``SLASH_QDMA_QPAIR_IOCTL_TRANSFER``:
 
 .. list-table::
    :header-rows: 1
