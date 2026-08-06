@@ -54,7 +54,7 @@
  *                            have_request remains true and no new EPOLLIN
  *                            events are armed, so the client cannot send
  *                            another request.  Completion is polled by
- *                            on_event_deferred_work() every 20 ms.
+ *                            on_event_completion().
  *
  * Typical synchronous request lifecycle:
  *
@@ -69,7 +69,7 @@
  *   1. EPOLLIN fires  -> client_handle_in()   -> have_request = true
  *   2. client_handle_request() submits async write
  *      -> pending_design_write = true, response deferred
- *   3. on_event_deferred_work() polls completion every 20 ms
+ *   3. on_event_completion() prepares the response
  *      -> on completion: have_response = true, have_request = false,
  *         pending_design_write = false
  *   4. EPOLLOUT fires -> client_handle_out()  -> have_response = false
@@ -143,12 +143,6 @@
 #include "ancillary.h"
 #include "vrtd/wire.h"
 
-/**
- * Polling interval (in microseconds) for the deferred-work timer.
- * on_event_deferred_work() fires every 20 ms to check whether any pending
- * asynchronous design writes have completed.
- */
-#define VRTD_DEFERRED_WORK_INTERVAL_USEC (20ULL * 1000ULL)
 #define VRTD_CFGMEM_MAX_PARTITION 15
 
 /* ---- Forward declarations ------------------------------------------------ */
@@ -726,7 +720,7 @@ int on_client_io(sd_event_source *s, int fd, uint32_t revents, void *user)
      * While a cfgmem program or standalone reset is running on the flash worker,
      * it mutates the shared device list, so we must not run any other handler
      * that touches device state.  Leave the request queued (have_request stays
-     * set, EPOLLIN disarmed); on_event_deferred_work() drains it once the
+     * set, EPOLLIN disarmed); on_event_completion() drains it once the
      * operation completes.
      */
     if (client->have_request && !client->have_response &&
@@ -765,38 +759,36 @@ int on_client_io(sd_event_source *s, int fd, uint32_t revents, void *user)
     return 0;
 }
 
-/* ---- Deferred work timer ------------------------------------------------ */
+/* ---- Deferred work completion ------------------------------------------- */
 
 /**
- * Timer callback that polls for completion of asynchronous design writes.
+ * Completion callback for asynchronous client work.
  *
- * Registered as a monotonic sd_event timer source.  Fires every
- * VRTD_DEFERRED_WORK_INTERVAL_USEC (20 ms).  For each client that has
- * pending_design_write == true, it calls client_finalize_pending_design_write()
- * to check whether the async write has finished.  If it has, that function
- * prepares the response and transitions the client state machine so the
- * response can be sent on the next I/O event.
+ * Runs on the event-loop thread once a worker has raised the daemon's
+ * completion signal, and turns the published results into client responses.
+ * The signal is cleared first, so a worker that finishes during the pass
+ * leaves the eventfd readable and earns a further callback.
  *
- * @param s     The sd_event_source for this timer.
- * @param usec  The monotonic timestamp at which this callback was scheduled.
- * @param user  Pointer to the global `struct vrtd` daemon state.
+ * @param s       The sd_event_source for the completion signal.
+ * @param fd      The completion eventfd.
+ * @param revents The epoll event mask that triggered this callback.
+ * @param user    Pointer to the global `struct vrtd` daemon state.
  * @return 0 on success, negative errno on fatal error.
  */
-int on_event_deferred_work(sd_event_source *s, uint64_t usec, void *user)
+int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user)
 {
     struct vrtd *state = user;
+    int ret;
+
+    (void) s;
+    (void) fd;
+    (void) revents;
 
     if (state == NULL) {
         return -1;
     }
 
-    /* Re-arm the timer for the next interval. */
-    uint64_t next_usec = usec + VRTD_DEFERRED_WORK_INTERVAL_USEC;
-    int ret = sd_event_source_set_time(s, next_usec);
-    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to set deferred work timer");
-
-    ret = sd_event_source_set_enabled(s, SD_EVENT_ON);
-    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to re-enable deferred work timer");
+    completion_signal_drain(state->completions);
 
     /*
      * Async device operations hold the device list exclusively.  While one runs,
@@ -820,7 +812,7 @@ int on_event_deferred_work(sd_event_source *s, uint64_t usec, void *user)
         return 0;
     }
 
-    /* Check each client for a completed async design write. */
+    /* Prepare at most one pending response per client. */
     for (size_t i = 0; i < state->clients.len;) {
         struct client *client = state->clients.d[i];
         if (client == NULL) {
@@ -1443,7 +1435,7 @@ static int client_handle_request(struct client *client)
  * Checks whether a pending asynchronous design write has completed and,
  * if so, prepares the response.
  *
- * Called from on_event_deferred_work() every 20 ms for each client that has
+ * Called from on_event_completion() for each client that has
  * pending_design_write == true.
  *
  * If the design_writer reports completion (success or failure):
@@ -1796,7 +1788,7 @@ static uint16_t client_handle_request_get_num_devices(
  * and sets the pending_design_write flag.
  *
  * Because the transfer is asynchronous, this handler does NOT prepare a
- * response.  The response is deferred until on_event_deferred_work() detects
+ * response.  The response is deferred until on_event_completion() detects
  * completion via client_finalize_pending_design_write().  While
  * pending_design_write is true the client is blocked from sending further
  * requests (EPOLLIN is disarmed).

@@ -48,6 +48,9 @@ struct vrtd {
      */
     struct completion_signal *completions;
 
+    /** @brief Event source watching @ref completions (owning, may be NULL). */
+    sd_event_source *completion_source;
+
     /**
      * @brief Background worker that runs cfgmem (flash) programming off the
      * event-loop thread (owning, may be NULL).

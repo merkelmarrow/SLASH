@@ -196,16 +196,17 @@ void client_claim_out_fds(struct client *client, uint16_t opcode);
 int on_client_io(sd_event_source *s, int fd, uint32_t revents, void *user);
 
 /**
- * @brief Deferred-work timer callback for completing asynchronous operations.
+ * @brief Completion callback for asynchronous operations.
  *
- * Invoked by the systemd event loop after a short delay to poll for completion
- * of asynchronous design writes and finalize the response to the client.
+ * Invoked by the systemd event loop once a worker thread has raised the
+ * daemon's completion signal, to finalize the responses that are now ready.
  *
- * @param s    The timer event source that fired.
- * @param usec The scheduled wakeup time in microseconds.
- * @param user Opaque pointer to the owning @c struct @c client.
+ * @param s       The event source watching the completion signal.
+ * @param fd      The completion eventfd.
+ * @param revents The epoll event mask that triggered this callback.
+ * @param user    Opaque pointer to the owning @c struct @c vrtd.
  * @return 0 on success, or a negative errno on error.
  */
-int on_event_deferred_work(sd_event_source *s, uint64_t usec, void *user);
+int on_event_completion(sd_event_source *s, int fd, uint32_t revents, void *user);
 
 #endif // VRTD_SERVE_H

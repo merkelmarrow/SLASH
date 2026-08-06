@@ -38,13 +38,8 @@ int ignoreIo(sd_event_source*, int, uint32_t, void*)
     return 0;
 }
 
-int ignoreTimer(sd_event_source*, uint64_t, void*)
-{
-    return 0;
-}
-
 /**
- * Two clients on one deferred-work pass, where the first is disconnected
+ * Two clients on one completion pass, where the first is disconnected
  * partway through the loop that walks them.
  *
  * A client whose design write has finished gets its epoll mask re-armed. That
@@ -57,16 +52,20 @@ protected:
     void SetUp() override
     {
         ASSERT_GE(sd_event_new(&event_), 0);
-        ASSERT_GE(sd_event_add_time(event_, &timer_, CLOCK_MONOTONIC, 0, 0,
-                                    ignoreTimer, nullptr), 0);
         state_.clients = client_ptr_array_init();
     }
 
     void TearDown() override
     {
         client_ptr_array_free(&state_.clients);
-        sd_event_source_unref(timer_);
         sd_event_unref(event_);
+    }
+
+    /* The handler takes its state from the user pointer and ignores its
+     * source, so there is nothing to raise. */
+    int runCompletionPass()
+    {
+        return on_event_completion(nullptr, -1, 0, &state_);
     }
 
     /**
@@ -105,7 +104,6 @@ protected:
 
     vrtd state_{};
     sd_event* event_{nullptr};
-    sd_event_source* timer_{nullptr};
 };
 
 TEST_F(DeferredWorkFixture, DisconnectingOneClientStillVisitsTheNext)
@@ -115,7 +113,7 @@ TEST_F(DeferredWorkFixture, DisconnectingOneClientStillVisitsTheNext)
     ASSERT_EQ(state_.clients.len, 2u);
     ASSERT_NE(dropped, survivor);
 
-    ASSERT_EQ(on_event_deferred_work(timer_, 0, &state_), 0);
+    ASSERT_EQ(runCompletionPass(), 0);
 
     ASSERT_EQ(state_.clients.len, 1u);
     EXPECT_EQ(state_.clients.d[0], survivor);
@@ -132,7 +130,7 @@ TEST_F(DeferredWorkFixture, DisconnectingEveryClientDrainsTheArray)
     addFinishedWriter(false);
     ASSERT_EQ(state_.clients.len, 3u);
 
-    ASSERT_EQ(on_event_deferred_work(timer_, 0, &state_), 0);
+    ASSERT_EQ(runCompletionPass(), 0);
 
     EXPECT_EQ(state_.clients.len, 0u);
 }
@@ -142,7 +140,7 @@ TEST_F(DeferredWorkFixture, FinishedWritersWithoutDisconnectAreAllFinalized)
     struct client* first = addFinishedWriter(true);
     struct client* second = addFinishedWriter(true);
 
-    ASSERT_EQ(on_event_deferred_work(timer_, 0, &state_), 0);
+    ASSERT_EQ(runCompletionPass(), 0);
 
     ASSERT_EQ(state_.clients.len, 2u);
     EXPECT_TRUE(first->have_response);

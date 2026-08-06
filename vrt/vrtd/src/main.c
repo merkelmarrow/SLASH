@@ -49,16 +49,6 @@
 #include "signals.h"
 #include "hotplug.h"
 
-/*
- * The deferred work timer fires every 20ms to poll for completion of
- * asynchronous design writes (e.g. bitstream loads to the FPGA fabric).
- * These operations are initiated by client requests but complete
- * asynchronously via the QDMA subsystem; a 20ms polling interval strikes
- * a balance between responsiveness and CPU overhead -- fast enough that
- * clients see sub-frame latency, slow enough to avoid busy-spinning.
- */
-#define VRTD_DEFERRED_WORK_INTERVAL_USEC (20ULL * 1000ULL)
-
 static void log_startup(void);
 static int configure_watchdog(sd_event *ev);
 static int configure_signals(sd_event *ev, struct vrtd *state);
@@ -180,10 +170,12 @@ int main(void)
     uint64_array_free(&state.deferred_buffer_cleanup_conn_ids);
 
     /*
-     * Safe only once every thread that can raise has been joined, which the
+     * Stop watching the eventfd before closing it.  Releasing the signal is
+     * safe only once every thread that can raise has been joined, which the
      * flash worker and device teardown above between them do.  Clients go
      * before devices because they point at them.
      */
+    (void) sd_event_source_disable_unrefp(&state.completion_source);
     cleanup_completion_signal(state.completions);
     state.completions = NULL;
 
@@ -392,33 +384,30 @@ static int configure_watchdog(sd_event *ev)
     return 0;
 }
 
+/**
+ * Watch the completion signal that worker threads raise.
+ *
+ * The source is held in the daemon state rather than floated on the loop, so
+ * that shutdown can stop watching the eventfd before closing it.
+ */
 static int configure_background_tasks(sd_event *ev, struct vrtd *state)
 {
-    uint64_t now = 0;
-    int ret = sd_event_now(ev, CLOCK_MONOTONIC, &now);
-    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to read event loop clock");
-
-    _cleanup_(sd_event_source_unrefp)
-    sd_event_source *source = NULL;
-    ret = sd_event_add_time(
+    int ret = sd_event_add_io(
         ev,
-        &source,
-        CLOCK_MONOTONIC,
-        now + VRTD_DEFERRED_WORK_INTERVAL_USEC,
-        VRTD_DEFERRED_WORK_INTERVAL_USEC / 2,
-        on_event_deferred_work,
+        &state->completion_source,
+        completion_signal_fd(state->completions),
+        EPOLLIN,
+        on_event_completion,
         state
     );
-    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to add deferred work timer");
+    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to watch the completion signal");
 
-    ret = sd_event_source_set_description(source, "Deferred request poll");
-    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to set deferred work timer description");
+    ret = sd_event_source_set_description(state->completion_source,
+                                          "Worker completions");
+    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to set completion source description");
 
-    ret = sd_event_source_set_floating(source, 1);
-    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to float deferred work timer source");
-
-    ret = sd_event_source_set_exit_on_failure(source, 1);
-    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to set exit-on-failure for deferred work timer");
+    ret = sd_event_source_set_exit_on_failure(state->completion_source, 1);
+    PROPAGATE_ERROR_SD_LOG(ret, LOG_ERR, "Failed to set exit-on-failure for completion source");
 
     return 0;
 }
