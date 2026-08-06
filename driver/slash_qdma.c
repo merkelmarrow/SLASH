@@ -2849,6 +2849,9 @@ static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
  * @qreq:           libqdma request (built by slash_qdma_xfer_prep()).
  * @done:           Completion signalled by @qreq.fp_done for async submissions.
  * @buf:            Kernel buffer the transfer references (one ref held).
+ * @entry:          Queue pair selected during preparation and retained after claim.
+ * @qtype:          Queue direction selected by the transfer descriptor.
+ * @claimed:        Whether a queue pair reference is held.
  * @device_active:  Whether device teardown must wait for backing cleanup.
  * @qhndl:          Resolved libqdma queue handle for the direction/qpair.
  * @start_entry:    First page index of the buffer slice being transferred.
@@ -2866,6 +2869,9 @@ struct slash_qdma_xfer_req {
     struct qdma_request qreq;
     struct completion done;
     struct slash_qdma_buf *buf;
+    struct slash_qdma_qpair_entry *entry;
+    enum queue_type_t qtype;
+    bool claimed;
     bool device_active;
     unsigned long qhndl;
     u64 start_entry;
@@ -3010,6 +3016,14 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     }
     qhndl = entry->qhndl[qtype];
     xr->buf = buf;
+    xr->entry = entry;
+    xr->qtype = qtype;
+    /*
+     * The queue pair must outlive the request, not just the ioctl that built
+     * it, because libqdma keeps hold of the handle taken from it.
+     */
+    slash_qdma_qpair_get(entry);
+    xr->claimed = true;
     xr->device_active = true;
     /*
      * Counted under the device lock alongside the shutdown check, so device
@@ -3068,6 +3082,9 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
 out_unlock:
     mutex_unlock(&qdma_dev->lock);
     if (rv) {
+        slash_qdma_qpair_put(xr->entry);
+        xr->claimed = false;
+        xr->entry = NULL;
         if (atomic_dec_and_test(&qdma_dev->active_xfers))
             wake_up_all(&qdma_dev->xfer_wq);
         xr->device_active = false;
@@ -3097,9 +3114,9 @@ out_unlock:
  * @xr: Prepared transfer request.
  *
  * Gives up this transfer's share of every page it owned, syncs back the pages
- * no other transfer is still using, and releases the optional clipped SGL and
- * the buffer reference taken in prep.  It is safe for prepared-but-unsubmitted
- * error paths.
+ * no other transfer is still using, and releases the clipped SGL and the
+ * buffer and queue pair references taken in prep.  It is safe for
+ * prepared-but-unsubmitted error paths.
  */
 static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
 {
@@ -3125,9 +3142,14 @@ static void slash_qdma_xfer_cleanup(struct slash_qdma_xfer_req *xr)
     xr->xfer_sgl = NULL;
     slash_qdma_buf_put(buf);
     xr->buf = NULL;
+    if (xr->claimed) {
+        slash_qdma_qpair_put(xr->entry);
+        xr->claimed = false;
+    }
     if (xr->device_active && atomic_dec_and_test(&qdma_dev->active_xfers))
         wake_up_all(&qdma_dev->xfer_wq);
     xr->device_active = false;
+    xr->entry = NULL;
 }
 
 /**
