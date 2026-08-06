@@ -2265,7 +2265,6 @@ static uint16_t client_submit_cfgmem_program(
         LOG(LOG_ERR, "cfgmem_program: flash worker unavailable");
         return VRTD_RET_INTERNAL_ERROR;
     }
-
     LOG(LOG_INFO, "Cfgmem program submitted dev=%u bdf=%s boot_device=%u partition=%u uid=%u conn_id=%llu",
         (unsigned int)dev_number,
         d->pci_info.bdf,
@@ -2452,7 +2451,6 @@ static uint16_t client_submit_device_reset(
         LOG(LOG_ERR, "reset_sequence: flash worker unavailable");
         return VRTD_RET_INTERNAL_ERROR;
     }
-
     uint64_t job_id = 0;
     int submit_ret = flash_worker_submit_reset_async(
         client->state->flash_worker,

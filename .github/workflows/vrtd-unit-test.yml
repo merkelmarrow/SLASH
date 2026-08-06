@@ -71,6 +71,9 @@ jobs:
           name: vrtd-coverage-report
           path: vrt/vrtd/build/coverage-report/
 
+  # The dma-buf tests run threads against shared lifetimes, where a use after
+  # free or a data race shows up as a pass on an unlucky day rather than as a
+  # failure. The sanitizers are what turn those into failures.
   vrtd_sanitizers:
     runs-on: ubuntu-24.04
     permissions: { contents: read }
