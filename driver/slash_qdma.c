@@ -55,6 +55,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/err.h>
@@ -3346,6 +3347,8 @@ static int slash_qdma_ioctl_buf_import_w(struct slash_qdma_dev *qdma_dev,
  * @xfer_sgl:       Optional per-transfer SGL copy with a clipped final entry.
  * @import_sgt:      Temporary imported attachment mapping.
  * @import_dir:      DMA direction used for @import_sgt.
+ * @fence:           Fence published on an imported buffer's reservation
+ *                   object, NULL for owned buffers.
  * @bytes_done:     Bytes transferred, filled on completion.
  * @err:            Negative errno if the sub-transfer failed, else 0.
  * @callback_result: True when the result came from libqdma's callback.
@@ -3375,6 +3378,7 @@ struct slash_qdma_xfer_req {
     struct qdma_sw_sg *xfer_sgl;
     struct sg_table *import_sgt;
     enum dma_data_direction import_dir;
+    struct dma_fence *fence;
     unsigned int bytes_done;
     int err;
     bool callback_result;
@@ -3496,11 +3500,81 @@ static const struct slash_qdma_buf_ops slash_qdma_owned_buf_ops = {
  * Imported dma-buf transfers.
  *
  * The exporter's reservation lock is held only for work that finishes on its
- * own: map the attachment and read the addresses out of it.  Waiting for the
- * fences already on the reservation happens with it dropped, and it is dropped
- * again before the transfer is submitted.  So no lock of ours is ever taken
- * underneath it, and no wait of ours ever happens underneath it.
+ * own: map the attachment, check the fences already on it, and publish a fence
+ * of our own.  Waiting for those fences happens with it dropped, and it is
+ * dropped again before the transfer is submitted.  So no lock of ours is ever
+ * taken underneath it, and no wait of ours ever happens underneath it.
+ *
+ * That published fence is what keeps the range usable once the lock is gone.
+ * Until it signals the exporter may move the buffer but must not release the
+ * old backing, which is why the mapping stays valid until the completion path
+ * unmaps it and why move_notify has nothing to invalidate.
  */
+
+/**
+ * struct slash_qdma_fence - Fence published for one in-flight transfer.
+ * @base: dma_fence handed to the exporter.  Must stay first: the default
+ *        release frees the fence pointer, and so the whole allocation.
+ * @lock: Fence lock.  Embedded so that it shares the fence's lifetime, which
+ *        outlives the transfer whenever the exporter keeps a reference.
+ *
+ * Every transfer gets a fresh fence context because each fence carries seqno
+ * 1.  Sharing a context would let a consumer treat two transfers as one
+ * timeline and keep only one of the two fences.
+ */
+struct slash_qdma_fence {
+    struct dma_fence base;
+    spinlock_t lock;
+};
+
+static const char *slash_qdma_fence_driver_name(struct dma_fence *fence)
+{
+    return "slash";
+}
+
+static const char *slash_qdma_fence_timeline_name(struct dma_fence *fence)
+{
+    return "slash-qdma-c2h";
+}
+
+/*
+ * No enable_signaling callback: every fence published here is signalled from
+ * the transfer's completion path, so software signalling is always on.
+ */
+static const struct dma_fence_ops slash_qdma_fence_ops = {
+    .get_driver_name = slash_qdma_fence_driver_name,
+    .get_timeline_name = slash_qdma_fence_timeline_name,
+};
+
+static struct dma_fence *slash_qdma_fence_create(void)
+{
+    struct slash_qdma_fence *fence;
+
+    fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+    if (!fence)
+        return NULL;
+    spin_lock_init(&fence->lock);
+    dma_fence_init(&fence->base, &slash_qdma_fence_ops, &fence->lock,
+                   dma_fence_context_alloc(1), 1);
+    return &fence->base;
+}
+
+/**
+ * slash_qdma_fence_retire() - Signal and drop a transfer's fence.
+ * @xr: Sub-transfer holding the fence, which may not have one.
+ *
+ * Signalling an already signalled fence is a no-op, so this is safe to call
+ * after the completion path has signalled.  Must be called with the exporter's
+ * reservation not held, see the caller.
+ */
+static void slash_qdma_fence_retire(struct slash_qdma_xfer_req *xr)
+{
+    if (!xr->fence)
+        return;
+    dma_fence_signal(xr->fence);
+    dma_fence_put(xr->fence);
+    xr->fence = NULL;
+}
 
 static int slash_qdma_imported_xfer_check(struct slash_qdma_buf *buf,
                                           const struct slash_qdma_subxfer *desc,
@@ -3535,14 +3609,17 @@ static int slash_qdma_resv_wait_result(long wait, bool shutting_down)
 }
 
 /**
- * slash_qdma_imported_xfer_prep() - Map an imported range for one transfer.
+ * slash_qdma_imported_xfer_prep() - Map an imported range and fence it.
  * @buf:  Imported buffer.
  * @desc: The requested sub-transfer.
  * @xr:   Sub-transfer to fill in.
  *
- * Maps the attachment and builds an SGL over the requested part of it.
- * Waiting for the exporter's other users happens with the reservation
- * released, so a busy buffer does not block that exporter's unrelated work.
+ * Publishes a fence on the exporter's reservation and builds an SGL over the
+ * mapped range.  The mapping and the fence go in under one unbroken hold of
+ * the reservation, because until the fence is there nothing stops the exporter
+ * moving the buffer.  Waiting for the exporter's other users happens with the
+ * reservation released, so a busy buffer does not block that exporter's
+ * unrelated work.
  *
  * Return: 0 with @xr ready to submit, or negative errno with nothing held.
  */
@@ -3561,10 +3638,13 @@ static int slash_qdma_imported_xfer_prep(
     lockdep_assert_not_held(&buf->qdma_dev->lock);
     if (!buf->attach)
         return -ENODEV;
+    xr->fence = slash_qdma_fence_create();
+    if (!xr->fence)
+        return -ENOMEM;
     xr->import_dir = DMA_FROM_DEVICE;
     rv = dma_resv_lock_interruptible(resv, NULL);
     if (rv)
-        return rv;
+        goto err_fence;
     /*
      * The exporter needs the reservation to move or free the buffer, so unlock
      * to wait, and require the reservation to be idle again on the way back.
@@ -3596,10 +3676,10 @@ static int slash_qdma_imported_xfer_prep(
         rv = slash_qdma_resv_wait_result(
             wait, READ_ONCE(buf->qdma_dev->hw_shutdown));
         if (rv < 0)
-            return rv;
+            goto err_fence;
         rv = dma_resv_lock_interruptible(resv, NULL);
         if (rv)
-            return rv;
+            goto err_fence;
     }
     if (!xr->import_sgt->nents) {
         rv = -EIO;
@@ -3637,6 +3717,13 @@ static int slash_qdma_imported_xfer_prep(
         rv = -EIO;
         goto err_free;
     }
+    /*
+     * Publish last, so that no failure can leave behind a fence that nothing
+     * will ever signal.  From here on the exporter knows the range is in use.
+     */
+    rv = slash_dma_resv_add_write_fence(resv, xr->fence);
+    if (rv)
+        goto err_free;
     xr->qreq.sgl = xr->xfer_sgl;
     xr->qreq.sgcnt = n;
     dma_resv_unlock(resv);
@@ -3650,6 +3737,9 @@ err_unmap:
     xr->import_sgt = NULL;
 err_unlock:
     dma_resv_unlock(resv);
+err_fence:
+    dma_fence_put(xr->fence);
+    xr->fence = NULL;
     return rv;
 }
 
@@ -3677,6 +3767,16 @@ static void slash_qdma_imported_xfer_cleanup(struct slash_qdma_xfer_req *xr)
     struct dma_resv *resv = buf->dmabuf->resv;
 
     lockdep_assert_not_held(&buf->qdma_dev->lock);
+    /*
+     * The completion path signals the fence but does not drop it, so this is
+     * where the reference always goes. Signalling again is a no-op there, and
+     * for a transfer rejected before submission it is the only signal, without
+     * which the exporter would wait for work that never ran.
+     *
+     * This runs before the reservation is taken below, because the exporter can
+     * be holding that reservation while waiting for this fence.
+     */
+    slash_qdma_fence_retire(xr);
     kvfree(xr->xfer_sgl);
     xr->xfer_sgl = NULL;
     if (xr->import_sgt) {
@@ -3737,6 +3837,17 @@ static void slash_qdma_xfer_publish(struct slash_qdma_xfer_req *xr,
 
     xr->bytes_done = bytes_done;
     xr->err = err;
+    /*
+     * Release the exporter as soon as the result is known rather than waiting
+     * for the ioctl thread to reach cleanup, since it may be blocked on this
+     * fence with its reservation lock held.
+     */
+    if (xr->fence) {
+        /* dma_fence_set_error() only accepts a negative errno. */
+        if (err < 0)
+            dma_fence_set_error(xr->fence, err);
+        dma_fence_signal(xr->fence);
+    }
     if (slash_qdma_lifecycle_result_done(&xr->entry->xfer_state))
         wake_up_all(&xr->entry->xfer_wq);
     xr->notify(xr);

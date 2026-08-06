@@ -84,6 +84,38 @@ static inline bool slash_dma_resv_is_idle(struct dma_resv *resv)
 }
 
 /*
+ * Publishing "this device is writing to the buffer" on a dma_resv.
+ *
+ * Both forms carry the same meaning to the exporter: wait for this fence
+ * before moving or reusing the backing store. Kernels from v5.19 hold one
+ * fence list tagged with a usage; before that a write goes in the dedicated
+ * exclusive slot, which dma-buf.h names as the slot for write access and
+ * which dynamic importers are required to obey.
+ *
+ * Filling the exclusive slot discards the previous contents of the
+ * reservation, shared fences included. That is only safe because the caller
+ * waits for every fence to signal, under the reservation lock, immediately
+ * before publishing, so nothing unsignalled can be discarded. It is also what
+ * serialises two transfers into one dma-buf: the second one's wait cannot
+ * finish until the first one's fence signals.
+ */
+static inline int slash_dma_resv_add_write_fence(struct dma_resv *resv,
+                                                 struct dma_fence *fence)
+{
+#if defined(SLASH_HAVE_DMA_RESV_ADD_FENCE)
+    int rv = dma_resv_reserve_fences(resv, 1);
+
+    if (rv)
+        return rv;
+    dma_resv_add_fence(resv, fence, DMA_RESV_USAGE_WRITE);
+    return 0;
+#else
+    dma_resv_add_excl_fence(resv, fence);
+    return 0;
+#endif
+}
+
+/*
  * MODULE_IMPORT_NS argument form.
  *
  * Pre-6.13: bare token, e.g. MODULE_IMPORT_NS(DMA_BUF). The kernel

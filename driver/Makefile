@@ -64,6 +64,7 @@ SLASH_QDMA_TIMING ?= 0
 SLASH_HAVE_VM_FLAGS_SET ?= n
 SLASH_HAVE_MODULE_IMPORT_NS_TOKEN ?= n
 SLASH_HAVE_DMA_RESV_USAGE ?= n
+SLASH_HAVE_DMA_RESV_ADD_FENCE ?= n
 SLASH_HAVE_URING_CMD ?= n
 SLASH_HAVE_URING_SQE_CMD ?= n
 SLASH_HAVE_CLASS_CREATE_ONE_ARG ?= n
@@ -110,6 +111,10 @@ endif
 
 ifeq ($(SLASH_HAVE_DMA_RESV_USAGE),y)
 ccflags-y += -DSLASH_HAVE_DMA_RESV_USAGE
+endif
+
+ifeq ($(SLASH_HAVE_DMA_RESV_ADD_FENCE),y)
+ccflags-y += -DSLASH_HAVE_DMA_RESV_ADD_FENCE
 endif
 
 # Optional io_uring uring_cmd async transfer path. Probed by kcompat; absent on
