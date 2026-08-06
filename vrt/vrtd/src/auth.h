@@ -229,6 +229,11 @@ int auth_request_buffer_close(
     const struct vrtd_req_buffer_close *req_body
 );
 
+int auth_request_dmabuf_register(
+    struct client *client,
+    const struct vrtd_req_dmabuf_register *req_body
+);
+
 /**
  * @brief Authorize a DESIGN_WRITE request (FPGA bitstream programming).
  *

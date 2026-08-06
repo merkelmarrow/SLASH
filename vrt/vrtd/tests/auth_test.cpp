@@ -67,6 +67,7 @@ class AuthTest : public ::testing::Test {
         ASSERT_EQ(role_merge_new(&fullaccess_role, "fullaccess"), 0);
         fullaccess_role->query = true;
         struct device_policy *dp = make_dp("any", true, true, true, true, true, true, true, true);
+        dp->dmabuf = true;
         struct device_policy *dp_ptr = dp;
         ASSERT_EQ(device_policy_ptr_array_push_move(&fullaccess_role->device_policies, &dp_ptr), 0);
 
@@ -197,6 +198,84 @@ TEST_F(AuthTest, BufferOpenAllowed) {
     EXPECT_EQ(auth_request_buffer_open(&cl, &req), 1);
 }
 
+TEST_F(AuthTest, DmabufRegisterAllowedFullaccess) {
+    assignRole(fullaccess_role);
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 0;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 1);
+}
+
+TEST_F(AuthTest, DmabufRegisterDeniedWithoutRawMemAccess) {
+    assignRole(fullaccess_role);
+    cl.role->device_policies.d[0]->raw_mem_access = false;
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 0;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 0);
+}
+
+TEST_F(AuthTest, DmabufRegisterDeniedWithoutDmabufPermission) {
+    assignRole(fullaccess_role);
+    cl.role->device_policies.d[0]->dmabuf = false;
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 0;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 0);
+}
+
+TEST_F(AuthTest, DmabufInvalidDeviceAllowedByWildcardPolicy) {
+    assignRole(fullaccess_role);
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 99;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 1);
+}
+
+TEST_F(AuthTest, DmabufInvalidDeviceDeniedBySpecificPolicy) {
+    struct role *role = nullptr;
+    ASSERT_EQ(role_merge_new(&role, "specific_dmabuf"), 0);
+    role->query = true;
+    struct device_policy *dp = make_dp(
+        "0000:00:00", true, true, true, true, true, true, true, true);
+    struct device_policy *dp_ptr = dp;
+    ASSERT_EQ(device_policy_ptr_array_push_move(
+                  &role->device_policies, &dp_ptr), 0);
+    cl.role = role;
+
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 99;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 0);
+}
+
+TEST_F(AuthTest, DmabufInvalidDeviceDeniedWithoutQuery) {
+    struct role *role = nullptr;
+    ASSERT_EQ(role_merge_new(&role, "no_query_dmabuf"), 0);
+    struct device_policy *dp = make_dp(
+        "any", true, true, true, true, true, true, true, true);
+    dp->dmabuf = true;
+    struct device_policy *dp_ptr = dp;
+    ASSERT_EQ(device_policy_ptr_array_push_move(
+                  &role->device_policies, &dp_ptr), 0);
+    cl.role = role;
+
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 99;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 0);
+}
+
+TEST_F(AuthTest, BufferPermissionDoesNotGrantDmabufImport) {
+    struct role *role = nullptr;
+    ASSERT_EQ(role_merge_new(&role, "buffer_only"), 0);
+    role->query = true;
+    struct device_policy *dp = make_dp(
+        "any", false, false, true, false, false, false, false, false);
+    struct device_policy *dp_ptr = dp;
+    ASSERT_EQ(device_policy_ptr_array_push_move(
+                  &role->device_policies, &dp_ptr), 0);
+    cl.role = role;
+
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 0;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 0);
+}
+
 TEST_F(AuthTest, BufferCloseAllowed) {
     assignRole(fullaccess_role);
     struct vrtd_req_buffer_close req{};
@@ -253,6 +332,13 @@ TEST_F(AuthTest, BufferOpenDeniedInfoOnly) {
     struct vrtd_req_buffer_open req{};
     req.dev_number = 0;
     EXPECT_EQ(auth_request_buffer_open(&cl, &req), 0);
+}
+
+TEST_F(AuthTest, DmabufRegisterDeniedInfoOnly) {
+    assignRole(info_role);
+    struct vrtd_req_dmabuf_register req{};
+    req.dev_number = 0;
+    EXPECT_EQ(auth_request_dmabuf_register(&cl, &req), 0);
 }
 
 TEST_F(AuthTest, DesignWriteDeniedInfoOnly) {

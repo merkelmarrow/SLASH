@@ -81,6 +81,7 @@ enum auth_subsystem {
     AUTH_SUBSYSTEM_BAR,
     AUTH_SUBSYSTEM_QDMA,
     AUTH_SUBSYSTEM_BUFFER,
+    AUTH_SUBSYSTEM_DMABUF,
     AUTH_SUBSYSTEM_DESIGN_WRITE,
     AUTH_SUBSYSTEM_CFGMEM_PROGRAM,
     AUTH_SUBSYSTEM_CLOCK,
@@ -97,6 +98,7 @@ static const char *auth_subsystem_name(enum auth_subsystem subsystem)
     case AUTH_SUBSYSTEM_BAR:          return "bar-access";
     case AUTH_SUBSYSTEM_QDMA:         return "qdma";
     case AUTH_SUBSYSTEM_BUFFER:       return "buffer";
+    case AUTH_SUBSYSTEM_DMABUF:       return "dmabuf";
     case AUTH_SUBSYSTEM_DESIGN_WRITE: return "design-write";
     case AUTH_SUBSYSTEM_CFGMEM_PROGRAM: return "cfgmem-program";
     case AUTH_SUBSYSTEM_CLOCK:        return "clock";
@@ -115,6 +117,7 @@ static bool device_policy_check(const struct device_policy *dp, enum auth_subsys
     case AUTH_SUBSYSTEM_BAR:          return dp->bar;
     case AUTH_SUBSYSTEM_QDMA:         return dp->qdma;
     case AUTH_SUBSYSTEM_BUFFER:       return dp->buffer;
+    case AUTH_SUBSYSTEM_DMABUF:       return dp->dmabuf;
     case AUTH_SUBSYSTEM_DESIGN_WRITE: return dp->design_write;
     case AUTH_SUBSYSTEM_CFGMEM_PROGRAM: return dp->cfgmem_program;
     case AUTH_SUBSYSTEM_CLOCK:        return dp->clock;
@@ -122,6 +125,19 @@ static bool device_policy_check(const struct device_policy *dp, enum auth_subsys
     case AUTH_SUBSYSTEM_RAW_MEM_ACCESS: return dp->raw_mem_access;
     default:                           return false;
     }
+}
+
+static bool role_has_wildcard_permission(
+    const struct role *role, enum auth_subsystem subsystem)
+{
+    for (size_t i = 0; i < role->device_policies.len; i++) {
+        const struct device_policy *policy = role->device_policies.d[i];
+
+        if (strcmp(policy->bdf, "any") == 0 &&
+            device_policy_check(policy, subsystem))
+            return true;
+    }
+    return false;
 }
 
 /**
@@ -690,6 +706,30 @@ int auth_request_buffer_close(
     return auth_check_device_permission(
         client, req_body->dev_number, AUTH_SUBSYSTEM_BUFFER, "buffer_close"
     );
+}
+
+int auth_request_dmabuf_register(
+    struct client *client,
+    const struct vrtd_req_dmabuf_register *req_body)
+{
+    int ret = ensure_role(client);
+    PROPAGATE_ERROR(ret);
+    if (req_body->dev_number >= client->state->devices.len) {
+        if (!client->role->query)
+            return 0;
+        return role_has_wildcard_permission(
+                   client->role, AUTH_SUBSYSTEM_DMABUF) &&
+               role_has_wildcard_permission(
+                   client->role, AUTH_SUBSYSTEM_RAW_MEM_ACCESS);
+    }
+    ret = auth_check_device_permission(
+        client, req_body->dev_number, AUTH_SUBSYSTEM_DMABUF,
+        "dmabuf_register");
+    if (ret <= 0)
+        return ret;
+    return auth_check_device_permission(
+        client, req_body->dev_number, AUTH_SUBSYSTEM_RAW_MEM_ACCESS,
+        "dmabuf_register");
 }
 
 /**
