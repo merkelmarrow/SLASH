@@ -70,6 +70,22 @@ struct CfgmemProgramStatus {
 
 using CfgmemProgressCallback = std::function<void(const CfgmemProgramStatus&)>;
 
+namespace detail {
+
+/**
+ * @internal Connection state shared between a Session and the handles it
+ * issues, so a handle can outlive a session move and observe a session close.
+ *
+ * The descriptor is only ever read or changed under @c mutex, which outlives
+ * every close, so a concurrent close and request cannot race.
+ */
+struct SessionConnection {
+    std::mutex mutex;
+    int fd = -1;
+};
+
+} // namespace detail
+
 /**
  * @brief Owning session/connection to the V Runtime Daemon (vrtd).
  *
@@ -206,6 +222,9 @@ public:
      *
      * Idempotent. After closing, @c isClosed()==true and further operations
      * on this session or on previously obtained @c Device/@c Bar objects will throw.
+     *
+     * Blocks until any request in flight on this session finishes, so the
+     * descriptor is never closed while another thread is still using it.
      */
     void close() noexcept;
 
@@ -221,8 +240,7 @@ public:
      */
     explicit operator bool() const noexcept;
 private:
-    int fd;
-    mutable std::unique_ptr<std::mutex> m;
+    std::shared_ptr<detail::SessionConnection> conn;
 
     /**
      * @internal Obtains a BAR for @p device. Called via @c Device::getBar().
