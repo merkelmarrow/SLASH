@@ -167,6 +167,8 @@ int main(void)
     state.flash_worker = NULL;
     client_ptr_array_free(&state.clients);
     device_ptr_array_free(&state.devices);
+    cleanup_config(state.config);
+    state.config = NULL;
     uint64_array_free(&state.deferred_buffer_cleanup_conn_ids);
 
     /*
