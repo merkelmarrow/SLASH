@@ -61,20 +61,25 @@ struct FakeBackend {
     std::atomic<int> qpairDelCalls{0};
     std::atomic<int> qpairFd{-1};
     std::atomic<int> closeTargetFd{-1};
-    int qpairAddError = 0;
-    int qpairStartError = 0;
-    int qpairGetFdError = 0;
-    int qpairStopError = 0;
-    int qpairDelFailures = 0;
-    int importError = 0;
-    int infoError = 0;
-    int openError = 0;
-    bool closeFails = false;
-    bool threadCreateFails = false;
-    bool blockImport = false;
-    bool blockFdSize = false;
-    bool blockClose = false;
-    bool blockQpairAdd = false;
+    /* Everything a job thread reads is atomic. A test sets these from the
+     * main thread while jobs are already running, and a plain scalar shared
+     * that way is a data race whatever the values happen to be. */
+    std::atomic<int> qpairAddError{0};
+    std::atomic<int> qpairStartError{0};
+    std::atomic<int> qpairGetFdError{0};
+    std::atomic<int> qpairStopError{0};
+    std::atomic<int> qpairDelFailures{0};
+    std::atomic<int> importError{0};
+    std::atomic<int> infoError{0};
+    std::atomic<int> openError{0};
+    std::atomic<bool> closeFails{false};
+    std::atomic<bool> threadCreateFails{false};
+    std::atomic<bool> blockImport{false};
+    std::atomic<bool> blockFdSize{false};
+    std::atomic<bool> blockClose{false};
+    std::atomic<bool> blockQpairAdd{false};
+    std::atomic<bool> blockQpairDel{false};
+    /* These are only ever touched while holding the mutex the job waits on. */
     bool qpairAddEntered = false;
     bool allowQpairAdd = false;
     bool fdSizeEntered = false;
@@ -83,12 +88,11 @@ struct FakeBackend {
     bool allowImport = false;
     bool allowFdSize = false;
     bool allowClose = false;
-    bool blockQpairDel = false;
     bool qpairDelEntered = false;
     bool allowQpairDel = false;
     struct slash_qdma_qpair_add lastQpair{};
     std::vector<std::string> qpairOps;
-    dmabuf_registry* lockProbeRegistry = nullptr;
+    std::atomic<dmabuf_registry*> lockProbeRegistry{nullptr};
     std::atomic<bool> registryLockHeldDuringDel{false};
     std::mutex mutex;
     std::condition_variable condition;
@@ -188,7 +192,10 @@ int fakeQpairAdd(slash_qdma*, struct slash_qdma_qpair_add* qpair)
 {
     backend->qpairAddCalls++;
     traceQpairOp("add");
-    backend->lastQpair = *qpair;
+    {
+        std::lock_guard lock(backend->mutex);
+        backend->lastQpair = *qpair;
+    }
     if (backend->blockQpairAdd) {
         std::unique_lock lock(backend->mutex);
         backend->qpairAddEntered = true;
@@ -245,9 +252,9 @@ int fakeQpairDel(slash_qdma*, uint32_t)
 {
     backend->qpairDelCalls++;
     traceQpairOp("del");
-    if (backend->lockProbeRegistry != nullptr) {
-        if (pthread_mutex_trylock(&backend->lockProbeRegistry->lock) == 0)
-            pthread_mutex_unlock(&backend->lockProbeRegistry->lock);
+    if (dmabuf_registry* probe = backend->lockProbeRegistry.load()) {
+        if (pthread_mutex_trylock(&probe->lock) == 0)
+            pthread_mutex_unlock(&probe->lock);
         else
             backend->registryLockHeldDuringDel = true;
     }
@@ -500,6 +507,14 @@ class RegistryTest : public ::testing::Test {
         return waitForTicket(owner, lastTicket_, response);
     }
 
+    /* Copied out rather than read in place: the job thread writes it, and
+     * holding the lock across the assertions would deadlock against the
+     * teardown the same lock serialises. */
+    struct slash_qdma_qpair_add takeLastQpair() {
+        std::lock_guard lock(backend_.mutex);
+        return backend_.lastQpair;
+    }
+
     void resetEndpointTrace() {
         dmabuf_import_endpoint_put(device_.dmabuf_import_endpoint);
         device_.dmabuf_import_endpoint = nullptr;
@@ -601,9 +616,10 @@ TEST_F(RegistryTest, EndpointOwnsC2hTransferQpair)
     resetEndpointTrace();
     auto* endpoint = dmabuf_import_endpoint_create(registry_, "@new");
     ASSERT_NE(endpoint, nullptr);
-    EXPECT_EQ(backend_.lastQpair.mode, VRTD_QDMA_Q_MODE_MM);
-    EXPECT_EQ(backend_.lastQpair.dir_mask, VRTD_QDMA_DIR_C2H);
-    EXPECT_EQ(backend_.lastQpair.mm_channel, VRTD_QDMA_DMABUF_CHANNEL);
+    struct slash_qdma_qpair_add lastQpair = takeLastQpair();
+    EXPECT_EQ(lastQpair.mode, VRTD_QDMA_Q_MODE_MM);
+    EXPECT_EQ(lastQpair.dir_mask, VRTD_QDMA_DIR_C2H);
+    EXPECT_EQ(lastQpair.mm_channel, VRTD_QDMA_DMABUF_CHANNEL);
     dmabuf_import_endpoint_put(endpoint);
     EXPECT_EQ(backend_.qpairOps,
               (std::vector<std::string>{"open", "info", "add", "start",
@@ -614,7 +630,7 @@ TEST_F(RegistryTest, EndpointOwnsC2hTransferQpair)
 TEST_F(RegistryTest, EndpointAcquisitionFailuresUnwindInReverseOrder)
 {
     struct FailureCase {
-        int FakeBackend::*error;
+        std::atomic<int> FakeBackend::*error;
         std::vector<std::string> operations;
     } cases[] = {
         {&FakeBackend::qpairAddError, {"open", "info", "add", "close-control"}},
