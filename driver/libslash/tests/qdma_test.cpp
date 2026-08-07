@@ -362,6 +362,105 @@ TEST_P(ParametrizedQdmaTest, ImportValidatesRange) {
     EXPECT_EQ(errno, EBADF);
 }
 
+TEST_P(ParametrizedQdmaTest, ImportedTransferLandsAtRegisteredBase) {
+    if (!mock) {
+        GTEST_SKIP() << "requires an exported dma-buf";
+    }
+    // A transfer into an imported range has to land at the registered base plus
+    // the sub-transfer offset.  An implementation that loses the base writes at
+    // the offset alone, which the untouched-region checks below catch.
+    static constexpr size_t EXPORT_SIZE = 12288;
+    static constexpr uint64_t FIRST_BASE = 4096;
+    static constexpr uint64_t SECOND_BASE = 8192;
+    static constexpr uint64_t BUF_OFFSET = 2048;
+    static constexpr size_t XFER_SIZE = 1024;
+    static constexpr uint8_t UNTOUCHED = 0xEE;
+
+    uint8_t fill[EXPORT_SIZE];
+    std::memset(fill, UNTOUCHED, sizeof(fill));
+    int exportFd = memfd_create("slash_import_place", MFD_CLOEXEC);
+    ASSERT_GE(exportFd, 0);
+    ASSERT_EQ(pwrite(exportFd, fill, sizeof(fill), 0),
+              static_cast<ssize_t>(sizeof(fill)));
+
+    struct slash_qdma_qpair_add req{};
+    req.mode     = 0;   /* QDMA_Q_MODE_MM */
+    req.dir_mask = 0x3; /* H2C | C2H */
+    ASSERT_EQ(slash_qdma_qpair_add(qdma_, &req), 0);
+    uint32_t qid = req.qid;
+    ASSERT_EQ(slash_qdma_qpair_start(qdma_, qid), 0);
+    int queue_fd = slash_qdma_qpair_get_fd(qdma_, qid, 0);
+    ASSERT_GE(queue_fd, 0);
+
+    // Two distinct patterns in device memory, one page apart, so a transfer
+    // that reads the wrong one is distinguishable from a misplaced write.
+    struct slash_qdma_buffer src_buf{};
+    ASSERT_EQ(slash_qdma_buffer_create(qdma_, 8192, &src_buf), 0);
+    auto *src = static_cast<uint8_t *>(src_buf.addr);
+    for (size_t i = 0; i < XFER_SIZE; ++i) {
+        src[i] = static_cast<uint8_t>(0x40 + (i & 0x3F));
+        src[4096 + i] = static_cast<uint8_t>(0x80 + (i & 0x3F));
+    }
+    ASSERT_EQ(slash_qdma_qpair_transfer(queue_fd, src_buf.fd, 0,
+                                        DDR_BASE_ADDRESS, XFER_SIZE,
+                                        SLASH_QDMA_XFER_H2C),
+              static_cast<ssize_t>(XFER_SIZE));
+    ASSERT_EQ(slash_qdma_qpair_transfer(queue_fd, src_buf.fd, 4096,
+                                        DDR_BASE_ADDRESS + 4096, XFER_SIZE,
+                                        SLASH_QDMA_XFER_H2C),
+              static_cast<ssize_t>(XFER_SIZE));
+
+    int firstFd = slash_qdma_buffer_import(qdma_, exportFd, FIRST_BASE,
+                                           EXPORT_SIZE - FIRST_BASE,
+                                           nullptr, nullptr);
+    ASSERT_GE(firstFd, 0);
+    ASSERT_EQ(slash_qdma_qpair_transfer(queue_fd, firstFd, BUF_OFFSET,
+                                        DDR_BASE_ADDRESS, XFER_SIZE,
+                                        SLASH_QDMA_XFER_C2H),
+              static_cast<ssize_t>(XFER_SIZE));
+
+    // A second range on the same exporter keeps its own base, so the first one
+    // still places its transfers at the base it registered.
+    int secondFd = slash_qdma_buffer_import(qdma_, exportFd, SECOND_BASE,
+                                            EXPORT_SIZE - SECOND_BASE,
+                                            nullptr, nullptr);
+    ASSERT_GE(secondFd, 0);
+    ASSERT_EQ(slash_qdma_qpair_transfer(queue_fd, secondFd, 0,
+                                        DDR_BASE_ADDRESS + 4096, XFER_SIZE,
+                                        SLASH_QDMA_XFER_C2H),
+              static_cast<ssize_t>(XFER_SIZE));
+    ASSERT_EQ(slash_qdma_qpair_transfer(queue_fd, firstFd, 0,
+                                        DDR_BASE_ADDRESS + 4096, XFER_SIZE,
+                                        SLASH_QDMA_XFER_C2H),
+              static_cast<ssize_t>(XFER_SIZE));
+
+    uint8_t got[XFER_SIZE];
+    ASSERT_EQ(pread(exportFd, got, sizeof(got), FIRST_BASE + BUF_OFFSET),
+              static_cast<ssize_t>(sizeof(got)));
+    EXPECT_EQ(std::memcmp(got, src, XFER_SIZE), 0);
+    ASSERT_EQ(pread(exportFd, got, sizeof(got), FIRST_BASE),
+              static_cast<ssize_t>(sizeof(got)));
+    EXPECT_EQ(std::memcmp(got, src + 4096, XFER_SIZE), 0);
+    ASSERT_EQ(pread(exportFd, got, sizeof(got), SECOND_BASE),
+              static_cast<ssize_t>(sizeof(got)));
+    EXPECT_EQ(std::memcmp(got, src + 4096, XFER_SIZE), 0);
+
+    // Nothing landed at the offset on its own, or below the registered base.
+    ASSERT_EQ(pread(exportFd, got, sizeof(got), BUF_OFFSET),
+              static_cast<ssize_t>(sizeof(got)));
+    EXPECT_EQ(std::memcmp(got, fill, XFER_SIZE), 0);
+    ASSERT_EQ(pread(exportFd, got, 1, FIRST_BASE + BUF_OFFSET - 1), 1);
+    EXPECT_EQ(got[0], UNTOUCHED);
+
+    EXPECT_EQ(close(firstFd), 0);
+    EXPECT_EQ(close(secondFd), 0);
+    EXPECT_EQ(close(exportFd), 0);
+    EXPECT_EQ(slash_qdma_buffer_destroy(&src_buf), 0);
+    EXPECT_EQ(close(queue_fd), 0);
+    EXPECT_EQ(slash_qdma_qpair_stop(qdma_, qid), 0);
+    EXPECT_EQ(slash_qdma_qpair_del(qdma_, qid), 0);
+}
+
 TEST_P(ParametrizedQdmaTest, QpairAddAcceptsKeyholeAperture) {
     struct slash_qdma_qpair_add req{};
     req.mode          = 0;   /* QDMA_Q_MODE_MM */
