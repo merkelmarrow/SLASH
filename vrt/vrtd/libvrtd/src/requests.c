@@ -170,14 +170,19 @@ static enum vrtd_ret vrtd_recv_response_fds(
     bool valid_ret = rh.ret == VRTD_RET_OK ||
                      (rh.ret >= VRTD_RET_BAD_REQUEST &&
                       rh.ret <= VRTD_RET_WIRE_MAX);
+    /* A transfer that failed part-way still reports how far it got, so it is
+     * the one non-OK reply that carries a body. */
+    bool transfer_result = opcode == VRTD_REQ_DMABUF_TRANSFER &&
+                           rh.ret == VRTD_RET_TRANSFER_FAILED;
     /* A short body would leave the caller reading fields the server never
      * wrote but a longer one is fine (see header documentation) */
     if ((size_t)rn != expect || !valid_ret ||
         (!known_opcode && rh.ret == VRTD_RET_OK) ||
         rh.size > resp_bufsz ||
-        (rh.ret == VRTD_RET_OK && expected_size != SIZE_MAX &&
+        ((rh.ret == VRTD_RET_OK || transfer_result) &&
+         expected_size != SIZE_MAX &&
          rh.size < expected_size) ||
-        (rh.ret != VRTD_RET_OK && rh.size != 0))
+        (rh.ret != VRTD_RET_OK && !transfer_result && rh.size != 0))
         goto bad_response;
 
     if (rh.ret == VRTD_RET_OK && opcode == VRTD_REQ_GET_SENSOR_INFO) {
@@ -1229,6 +1234,52 @@ enum vrtd_ret vrtd_dmabuf_register(
     reg_out->transfer_hint = resp.transfer_hint;
 
     return VRTD_RET_OK;
+}
+
+enum vrtd_ret vrtd_dmabuf_transfer_c2h(
+    int fd,
+    const struct vrtd_dmabuf_registration *reg,
+    uint64_t device_address,
+    uint64_t offset,
+    uint64_t length,
+    uint64_t request_cookie,
+    uint64_t *bytes_completed_out
+)
+{
+    if (reg == NULL || bytes_completed_out == NULL) {
+        return VRTD_RET_BAD_LIB_CALL;
+    }
+    *bytes_completed_out = 0;
+
+    struct vrtd_req_dmabuf_transfer req = {
+        .direction = VRTD_DMABUF_TRANSFER_C2H,
+        .registration_token = reg->token,
+        .offset = offset,
+        .length = length,
+        .device_address = device_address,
+        .request_cookie = request_cookie,
+    };
+    struct vrtd_resp_dmabuf_transfer resp = {0};
+
+    enum vrtd_ret ret = vrtd_raw_request(fd, VRTD_REQ_DMABUF_TRANSFER,
+                                         &req, sizeof(req),
+                                         &resp, sizeof(resp),
+                                         NULL, NULL);
+    if (ret != VRTD_RET_OK && ret != VRTD_RET_TRANSFER_FAILED) {
+        return ret;
+    }
+
+    /* A reply that does not echo the cookie, or that claims more than was
+     * asked for, did not describe this request. */
+    if (resp.request_cookie != request_cookie ||
+        resp.bytes_completed > length ||
+        (ret == VRTD_RET_OK && resp.bytes_completed != length)) {
+        return VRTD_RET_BAD_CONN;
+    }
+
+    *bytes_completed_out = resp.bytes_completed;
+
+    return ret;
 }
 
 enum vrtd_ret vrtd_dmabuf_unregister(

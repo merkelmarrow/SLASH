@@ -179,6 +179,12 @@ class ScriptedPeer {
 
     void queueError(uint16_t ret) { queueResponse(ret, nullptr, 0); }
 
+    /** The sequence number of the request answered before the pending one. */
+    uint32_t previousSeqno() const { return nextSeqno_ - 1; }
+
+    /** The sequence number the call not yet made will carry. */
+    uint32_t nextSeqno() const { return nextSeqno_; }
+
     void sendReply(uint16_t ret, const void* body, size_t size, uint32_t seqno,
                    int attachedFd = -1) {
         vrtd_resp_header header = {

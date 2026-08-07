@@ -445,6 +445,7 @@ TEST(Ancillary, RequestOpcodeDescriptorPolicy)
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_CFGMEM_PROGRAM_START), 1);
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_DMABUF_REGISTER), 1);
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_DMABUF_UNREGISTER), 0);
+    EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_DMABUF_TRANSFER), 0);
     EXPECT_EQ(vrtd_request_expected_fds(VRTD_REQ_GET_NUM_DEVICES), 0);
     EXPECT_EQ(vrtd_request_expected_fds(UINT16_MAX), 0);
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_GET_BAR_FD, nullptr), 1);
@@ -452,6 +453,7 @@ TEST(Ancillary, RequestOpcodeDescriptorPolicy)
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_BUFFER_OPEN, nullptr), 1);
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_GET_NUM_DEVICES, nullptr), 0);
     EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_DMABUF_REGISTER, nullptr), 0);
+    EXPECT_EQ(vrtd_response_expected_fds(VRTD_REQ_DMABUF_TRANSFER, nullptr), 0);
     EXPECT_TRUE(vrtd_response_expected_size(VRTD_REQ_GET_NUM_DEVICES,
                                             &expectedSize));
     EXPECT_EQ(expectedSize, sizeof(vrtd_resp_get_num_devices));
@@ -465,6 +467,9 @@ TEST(Ancillary, RequestOpcodeDescriptorPolicy)
     EXPECT_TRUE(vrtd_response_expected_size(VRTD_REQ_DMABUF_UNREGISTER,
                                             &expectedSize));
     EXPECT_EQ(expectedSize, sizeof(vrtd_resp_dmabuf_unregister));
+    EXPECT_TRUE(vrtd_response_expected_size(VRTD_REQ_DMABUF_TRANSFER,
+                                            &expectedSize));
+    EXPECT_EQ(expectedSize, sizeof(vrtd_resp_dmabuf_transfer));
 }
 
 TEST(AncillaryIntegration, FatalInputRemovesClient)
@@ -762,12 +767,47 @@ TEST(AncillaryIntegration, LibvrtdRejectsMismatchedSensorCount)
     server.join();
 }
 
+TEST(AncillaryIntegration, LibvrtdPreservesTransferResultBodies)
+{
+    auto sockets = socketPair();
+    vrtd_resp_dmabuf_transfer sent = {
+        .request_cookie = 0x1234,
+        .bytes_completed = 1024u,
+    };
+    std::thread server = fakeServerWithBody(
+        sockets[0].get(), VRTD_RET_TRANSFER_FAILED, sent);
+    /* A failed transfer is the one error that still carries a body, because
+     * how far it got is the answer the caller needs. */
+    vrtd_resp_dmabuf_transfer body{};
+    EXPECT_EQ(vrtd_raw_request(
+                  sockets[1].get(), VRTD_REQ_DMABUF_TRANSFER,
+                  nullptr, 0, &body, sizeof(body), nullptr, nullptr),
+              VRTD_RET_TRANSFER_FAILED);
+    EXPECT_EQ(body.request_cookie, 0x1234u);
+    EXPECT_EQ(body.bytes_completed, 1024u);
+    server.join();
+}
+
 TEST(AncillaryIntegration, LibvrtdRejectsUnrelatedErrorBody)
 {
     auto sockets = socketPair();
     std::thread server = fakeServerWithBody(
         sockets[0].get(), VRTD_RET_INTERNAL_ERROR,
         vrtd_resp_get_num_devices{.num_devices = 1});
+    uint32_t devices = 0;
+    EXPECT_EQ(vrtd_get_num_devices(sockets[1].get(), &devices),
+              VRTD_RET_BAD_CONN);
+    server.join();
+}
+
+/* The body exception is keyed on the opcode as well as the return code, so an
+ * error body on any other opcode is still rejected. */
+TEST(AncillaryIntegration, LibvrtdRejectsTransferFailureForOtherOpcode)
+{
+    auto sockets = socketPair();
+    std::thread server = fakeServerWithBody(
+        sockets[0].get(), VRTD_RET_TRANSFER_FAILED,
+        vrtd_resp_dmabuf_transfer{});
     uint32_t devices = 0;
     EXPECT_EQ(vrtd_get_num_devices(sockets[1].get(), &devices),
               VRTD_RET_BAD_CONN);

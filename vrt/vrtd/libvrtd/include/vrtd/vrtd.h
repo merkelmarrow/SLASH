@@ -783,6 +783,36 @@ enum vrtd_ret vrtd_dmabuf_register(
 );
 
 /**
+ * @brief Transfer device data into a registered dma-buf range.
+ *
+ * Synchronous device-to-host only. The call returns once the daemon reports
+ * completion, and one transfer may be outstanding per registration.
+ *
+ * @param fd                  Connected vrtd socket file descriptor.
+ * @param reg                 Registration from @c vrtd_dmabuf_register().
+ * @param device_address      Device-side source address.
+ * @param offset              Byte offset within the registered range.
+ * @param length              Non-zero transfer length in bytes.
+ * @param request_cookie      Opaque value echoed back by the daemon.
+ * @param bytes_completed_out Output pointer for the completed byte count.
+ *
+ * @return #VRTD_RET_OK on exact completion; #VRTD_RET_TRANSFER_FAILED when the
+ *         transfer failed, where @p bytes_completed_out reports the bytes the
+ *         daemon knows completed; #VRTD_RET_BUSY when a transfer is already
+ *         outstanding; otherwise a #vrtd_ret error code.
+ * @pre @p reg and @p bytes_completed_out must not be NULL.
+ */
+enum vrtd_ret vrtd_dmabuf_transfer_c2h(
+    int fd,
+    const struct vrtd_dmabuf_registration *reg,
+    uint64_t device_address,
+    uint64_t offset,
+    uint64_t length,
+    uint64_t request_cookie,
+    uint64_t *bytes_completed_out
+);
+
+/**
  * @brief Release a dma-buf registration.
  *
  * Revokes the capability immediately. Releasing the daemon's reference to the

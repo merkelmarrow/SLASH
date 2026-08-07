@@ -86,7 +86,15 @@ class LibvrtdDmabufTest : public ::testing::Test {
         peer_.queueResponse(ret, body, size, attachedFd);
     }
 
+    void queueResponseWithSeqno(uint16_t ret, const void* body, size_t size,
+                                uint32_t seqno) {
+        peer_.queueResponseWithSeqno(ret, body, size, seqno);
+    }
+
     void queueError(uint16_t ret) { peer_.queueError(ret); }
+
+    uint32_t previousSeqno() const { return peer_.previousSeqno(); }
+    uint32_t nextSeqno() const { return peer_.nextSeqno(); }
 
     CapturedRequest takeRequest() { return peer_.takeRequest(); }
 
@@ -339,6 +347,242 @@ TEST_F(LibvrtdDmabufTest, RegisterRejectsShortResponseBody)
     EXPECT_EQ(registration.transfer_hint, 0u);
 }
 
+TEST_F(LibvrtdDmabufTest, TransferReportsCompletedBytes)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 0xfeedu,
+        .bytes_completed = 4096,
+    };
+    queueResponse(VRTD_RET_OK, &body, sizeof(body));
+
+    uint64_t completed = 0;
+    ASSERT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 0xfeedu, &completed),
+              VRTD_RET_OK);
+    EXPECT_EQ(completed, 4096u);
+
+    CapturedRequest captured = takeRequest();
+    ASSERT_EQ(captured.size, static_cast<ssize_t>(
+                  sizeof(vrtd_req_header) +
+                  sizeof(vrtd_req_dmabuf_transfer)));
+    EXPECT_EQ(captured.header.opcode, VRTD_REQ_DMABUF_TRANSFER);
+    EXPECT_EQ(captured.fd, -1);
+
+    auto* request =
+        reinterpret_cast<vrtd_req_dmabuf_transfer*>(captured.body.data());
+    EXPECT_EQ(request->flags, 0u);
+    EXPECT_EQ(request->direction, VRTD_DMABUF_TRANSFER_C2H);
+    EXPECT_EQ(request->registration_token.handle, 3u);
+    EXPECT_EQ(request->registration_token.generation, 9u);
+    EXPECT_EQ(request->offset, 0u);
+    EXPECT_EQ(request->length, 4096u);
+    EXPECT_EQ(request->device_address, 0x1000u);
+    EXPECT_EQ(request->request_cookie, 0xfeedu);
+    EXPECT_EQ(request->reserved, 0u);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferFailedReportsKnownBytes)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 0xabcu,
+        .bytes_completed = 2048,
+    };
+    queueResponse(VRTD_RET_TRANSFER_FAILED, &body, sizeof(body));
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 0xabcu, &completed),
+              VRTD_RET_TRANSFER_FAILED);
+    EXPECT_EQ(completed, 2048u);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferFailedWithZeroBytesIsReported)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {.request_cookie = 1};
+    queueResponse(VRTD_RET_TRANSFER_FAILED, &body, sizeof(body));
+
+    uint64_t completed = 12345;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 1, &completed),
+              VRTD_RET_TRANSFER_FAILED);
+    EXPECT_EQ(completed, 0u);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferRejectsCookieMismatch)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 0x1111u,
+        .bytes_completed = 4096,
+    };
+    queueResponse(VRTD_RET_OK, &body, sizeof(body));
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 0x2222u, &completed),
+              VRTD_RET_BAD_CONN);
+    EXPECT_EQ(completed, 0u);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferRejectsShortSuccessfulCompletion)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 5,
+        .bytes_completed = 2048,
+    };
+    queueResponse(VRTD_RET_OK, &body, sizeof(body));
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 5, &completed),
+              VRTD_RET_BAD_CONN);
+    EXPECT_EQ(completed, 0u);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferRejectsOverlongCompletion)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 5,
+        .bytes_completed = 8192,
+    };
+    queueResponse(VRTD_RET_TRANSFER_FAILED, &body, sizeof(body));
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 5, &completed),
+              VRTD_RET_BAD_CONN);
+    EXPECT_EQ(completed, 0u);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferRejectsWrongResponseBodySize)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    uint64_t truncated = 0;
+    queueResponse(VRTD_RET_OK, &truncated, sizeof(truncated));
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 5, &completed),
+              VRTD_RET_BAD_CONN);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferRejectsReplyToAnEarlierRequest)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 5,
+        .bytes_completed = 4096,
+    };
+    /* Numbered for the registration that has already been answered, which is
+     * how a reply abandoned by an interrupted receive arrives. */
+    queueResponseWithSeqno(VRTD_RET_OK, &body, sizeof(body),
+                           previousSeqno());
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 5, &completed),
+              VRTD_RET_RESPONSE_MISMATCH);
+    EXPECT_EQ(completed, 0u);
+
+    /* The connection is a request behind, so it has to be out of use. Probed
+     * with a bare send, which reports the shutdown without waiting for a
+     * reply that would never come. */
+    char probe = 0;
+    errno = 0;
+    EXPECT_EQ(send(client(), &probe, sizeof(probe), MSG_NOSIGNAL), -1);
+    EXPECT_EQ(errno, EPIPE);
+}
+
+/*
+ * The counter is 32 bits wide and wraps, so distinctness only holds if the
+ * whole width is compared. A reply differing from its request in the high half
+ * alone would pass a check narrowed to 16 bits and be handed over as the
+ * answer.
+ */
+TEST_F(LibvrtdDmabufTest, TransferComparesTheWholeSequenceNumber)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 5,
+        .bytes_completed = 4096,
+    };
+    queueResponseWithSeqno(VRTD_RET_OK, &body, sizeof(body),
+                           nextSeqno() ^ 0xffff0000u);
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0, 4096,
+                                       5, &completed),
+              VRTD_RET_RESPONSE_MISMATCH);
+    EXPECT_EQ(completed, 0u);
+}
+
+TEST_F(LibvrtdDmabufTest, TransferRejectsUnexpectedDescriptorInResponse)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    vrtd_resp_dmabuf_transfer body = {
+        .request_cookie = 5,
+        .bytes_completed = 4096,
+    };
+    queueResponse(VRTD_RET_OK, &body, sizeof(body), dmabufFd_);
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 5, &completed),
+              VRTD_RET_BAD_CONN);
+    (void)takeRequest();
+    expectNoDescriptorLeak();
+}
+
+TEST_F(LibvrtdDmabufTest, TransferPropagatesWireErrors)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    const uint16_t codes[] = {
+        VRTD_RET_BAD_REQUEST, VRTD_RET_INVALID_ARGUMENT, VRTD_RET_BUSY,
+        VRTD_RET_UNSUPPORTED, VRTD_RET_STALE_REGISTRATION_TOKEN,
+        VRTD_RET_INTERNAL_ERROR,
+    };
+    for (uint16_t code : codes) {
+        queueError(code);
+        uint64_t completed = 7;
+        EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                           4096, 5, &completed),
+                  code);
+        EXPECT_EQ(completed, 0u);
+        (void)takeRequest();
+    }
+}
+
+TEST_F(LibvrtdDmabufTest, TransferRejectsNullArgumentsWithoutSending)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    uint64_t completed = 0;
+
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), nullptr, 0x1000, 0, 4096, 5,
+                                       &completed),
+              VRTD_RET_BAD_LIB_CALL);
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 5, nullptr),
+              VRTD_RET_BAD_LIB_CALL);
+    expectNothingSent();
+}
+
+TEST_F(LibvrtdDmabufTest, TransferOnClosedPeerReportsBadConn)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    close(sockets_[1]);
+    sockets_[1] = -1;
+
+    uint64_t completed = 0;
+    EXPECT_EQ(vrtd_dmabuf_transfer_c2h(client(), &registration, 0x1000, 0,
+                                       4096, 5, &completed),
+              VRTD_RET_BAD_CONN);
+}
+
 TEST_F(LibvrtdDmabufTest, UnregisterSendsToken)
 {
     vrtd_dmabuf_registration registration = registerOk();
@@ -378,6 +622,50 @@ TEST_F(LibvrtdDmabufTest, UnregisterRejectsNullWithoutSending)
     EXPECT_EQ(vrtd_dmabuf_unregister(client(), nullptr),
               VRTD_RET_BAD_LIB_CALL);
     expectNothingSent();
+}
+
+/*
+ * libvrtd takes no lock, so two threads on one connection have two requests
+ * outstanding at once and either may be handed the other's reply. What keeps
+ * that from becoming a wrong answer is that no two requests from this process
+ * carry the same sequence number, so a crossed reply is refused instead of
+ * returned. vrtd::Session is what serialises, and a C caller connects per
+ * thread.
+ */
+TEST_F(LibvrtdDmabufTest, ConcurrentCallersNeverAcceptEachOthersReply)
+{
+    vrtd_dmabuf_registration registration = registerOk();
+    std::atomic<int> wrongAnswers{0};
+
+    auto transfer = [&](uint64_t cookie) {
+        uint64_t completed = 0;
+        vrtd_ret ret = vrtd_dmabuf_transfer_c2h(
+            client(), &registration, 0x1000, 0, 4096, cookie, &completed);
+        if (ret == VRTD_RET_OK && completed != cookie) wrongAnswers++;
+    };
+    std::thread first(transfer, 4096);
+    std::thread second(transfer, 2048);
+
+    /* Take both before answering either, so both really are in flight. */
+    CapturedRequest a = peer_.awaitRequest();
+    CapturedRequest b = peer_.awaitRequest();
+    EXPECT_NE(a.header.seqno, b.header.seqno)
+        << "concurrent callers reused a sequence number";
+    for (const CapturedRequest* request : {&a, &b}) {
+        vrtd_req_dmabuf_transfer sent{};
+        std::memcpy(&sent, request->body.data(), sizeof(sent));
+        /* Echo the cookie back as the byte count so a reply delivered to the
+         * wrong caller is visible as one. */
+        vrtd_resp_dmabuf_transfer body = {.request_cookie = sent.request_cookie,
+                                          .bytes_completed =
+                                              sent.request_cookie};
+        peer_.sendReply(VRTD_RET_OK, &body, sizeof(body),
+                        request->header.seqno);
+    }
+    first.join();
+    second.join();
+
+    EXPECT_EQ(wrongAnswers.load(), 0);
 }
 
 } // namespace
