@@ -65,6 +65,9 @@ struct dmabuf_qpair_ops {
     int (*get_fd)(struct slash_qdma *, uint32_t, int);
     int (*stop)(struct slash_qdma *, uint32_t);
     int (*del)(struct slash_qdma *, uint32_t);
+    ssize_t (*transfer)(int qpair_fd, int buffer_fd, uint64_t buffer_offset,
+                        uint64_t device_address, uint64_t length,
+                        uint32_t direction);
 };
 
 /**

@@ -59,6 +59,7 @@ struct FakeBackend {
     std::atomic<int> qpairGetFdCalls{0};
     std::atomic<int> qpairStopCalls{0};
     std::atomic<int> qpairDelCalls{0};
+    std::atomic<int> transferCalls{0};
     std::atomic<int> qpairFd{-1};
     std::atomic<int> closeTargetFd{-1};
     /* Everything a job thread reads is atomic. A test sets these from the
@@ -70,6 +71,12 @@ struct FakeBackend {
     std::atomic<int> qpairStopError{0};
     std::atomic<int> qpairDelFailures{0};
     std::atomic<int> importError{0};
+    std::atomic<int> transferError{0};
+    std::atomic<ssize_t> transferResult{-1};
+    std::atomic<uint64_t> transferOffset{0};
+    std::atomic<uint64_t> transferDeviceAddress{0};
+    std::atomic<uint64_t> transferLength{0};
+    std::atomic<uint32_t> transferDirection{0};
     std::atomic<int> infoError{0};
     std::atomic<int> openError{0};
     std::atomic<bool> closeFails{false};
@@ -79,9 +86,12 @@ struct FakeBackend {
     std::atomic<bool> blockClose{false};
     std::atomic<bool> blockQpairAdd{false};
     std::atomic<bool> blockQpairDel{false};
+    std::atomic<bool> blockTransfer{false};
     /* These are only ever touched while holding the mutex the job waits on. */
     bool qpairAddEntered = false;
     bool allowQpairAdd = false;
+    bool transferEntered = false;
+    bool allowTransfer = false;
     bool fdSizeEntered = false;
     bool importEntered = false;
     bool closeEntered = false;
@@ -94,6 +104,7 @@ struct FakeBackend {
     std::vector<std::string> qpairOps;
     std::atomic<dmabuf_registry*> lockProbeRegistry{nullptr};
     std::atomic<bool> registryLockHeldDuringDel{false};
+    std::atomic<bool> registryLockHeldDuringTransfer{false};
     std::mutex mutex;
     std::condition_variable condition;
 };
@@ -271,6 +282,34 @@ int fakeQpairDel(slash_qdma*, uint32_t)
     return 0;
 }
 
+ssize_t fakeTransfer(int, int, uint64_t offset, uint64_t deviceAddress,
+                     uint64_t length, uint32_t direction)
+{
+    backend->transferCalls++;
+    backend->transferOffset = offset;
+    backend->transferDeviceAddress = deviceAddress;
+    backend->transferLength = length;
+    backend->transferDirection = direction;
+    if (dmabuf_registry* probe = backend->lockProbeRegistry.load()) {
+        if (pthread_mutex_trylock(&probe->lock) == 0)
+            pthread_mutex_unlock(&probe->lock);
+        else
+            backend->registryLockHeldDuringTransfer = true;
+    }
+    if (backend->blockTransfer) {
+        std::unique_lock lock(backend->mutex);
+        backend->transferEntered = true;
+        backend->condition.notify_all();
+        backend->condition.wait(lock, [] { return backend->allowTransfer; });
+    }
+    if (backend->transferError != 0) {
+        errno = backend->transferError;
+        return -1;
+    }
+    ssize_t result = backend->transferResult.load();
+    return result >= 0 ? result : static_cast<ssize_t>(length);
+}
+
 struct CancelPrepareArgs {
     dmabuf_registry* registry;
     device* target;
@@ -425,6 +464,7 @@ class RegistryTest : public ::testing::Test {
         ops_.qpair.get_fd = fakeQpairGetFd;
         ops_.qpair.stop = fakeQpairStop;
         ops_.qpair.del = fakeQpairDel;
+        ops_.qpair.transfer = fakeTransfer;
         ops_.buffer_import = fakeImport;
         ops_.fd_size = fakeFdSize;
         ops_.close_fd = fakeClose;
@@ -461,6 +501,7 @@ class RegistryTest : public ::testing::Test {
             backend_.allowImport = true;
             backend_.allowFdSize = true;
             backend_.allowClose = true;
+            backend_.allowTransfer = true;
         }
         backend_.condition.notify_all();
         waitForBackend([this] {
@@ -565,6 +606,33 @@ class RegistryTest : public ::testing::Test {
         return VRTD_RET_INTERNAL_ERROR;
     }
 
+    vrtd_req_dmabuf_transfer transferRequest(
+        const vrtd_dmabuf_registration_token& token, uint64_t offset = 0,
+        uint64_t length = 4096) {
+        return {
+            .direction = VRTD_DMABUF_TRANSFER_C2H,
+            .registration_token = token,
+            .offset = offset,
+            .length = length,
+            .device_address = 0x4000000000,
+            .request_cookie = 0x12345678,
+        };
+    }
+
+    uint16_t waitForTransfer(vrtd_resp_dmabuf_transfer* response) {
+        auto end = deadline();
+        while (std::chrono::steady_clock::now() < end) {
+            bool done = false;
+            uint16_t result = dmabuf_registry_transfer_poll(
+                registry_, 1, lastTicket_, &done, response);
+            if (done)
+                return result;
+            sched_yield();
+        }
+        ADD_FAILURE() << "transfer did not complete";
+        return VRTD_RET_INTERNAL_ERROR;
+    }
+
     FakeBackend backend_{};
     dmabuf_registry_ops ops_{};
     dmabuf_registry_limits limits_{};
@@ -597,6 +665,358 @@ TEST_F(RegistryTest, AsyncRegisterAndUnregisterOwnsImportedFd)
     EXPECT_EQ(unregisterBuffer(1, response.registration_token),
               VRTD_RET_OK);
     EXPECT_EQ(registry_->slots[0].state, DMABUF_REGISTRATION_FREE);
+}
+
+TEST_F(RegistryTest, TransferCompletesExactlyAndRejectsConcurrentUse)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.blockTransfer = true;
+    backend_.lockProbeRegistry = registry_;
+
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    waitForBackend([this] { return backend_.transferEntered; },
+                   "transfer did not enter backend");
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_BUSY);
+    EXPECT_EQ(dmabuf_registry_unregister_start(
+                  registry_, 1, registration.registration_token,
+                  &lastTicket_), VRTD_RET_BUSY);
+    {
+        std::lock_guard lock(backend_.mutex);
+        backend_.allowTransfer = true;
+    }
+    backend_.condition.notify_all();
+    vrtd_resp_dmabuf_transfer response{};
+    EXPECT_EQ(waitForTransfer(&response), VRTD_RET_OK);
+    EXPECT_EQ(response.request_cookie, request.request_cookie);
+    EXPECT_EQ(response.bytes_completed, request.length);
+    EXPECT_EQ(backend_.transferOffset, request.offset);
+    EXPECT_EQ(backend_.transferDeviceAddress, request.device_address);
+    EXPECT_EQ(backend_.transferLength, request.length);
+    EXPECT_EQ(backend_.transferDirection, SLASH_QDMA_XFER_C2H);
+    EXPECT_FALSE(backend_.registryLockHeldDuringTransfer.load());
+    backend_.lockProbeRegistry = nullptr;
+    EXPECT_EQ(unregisterBuffer(1, registration.registration_token),
+              VRTD_RET_OK);
+}
+
+TEST_F(RegistryTest, TransferValidatesRegisteredRangeAndDirection)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token, 1024, 3072);
+
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    vrtd_resp_dmabuf_transfer response{};
+    EXPECT_EQ(waitForTransfer(&response), VRTD_RET_OK);
+
+    request = transferRequest(registration.registration_token, 4096, 1);
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request = transferRequest(registration.registration_token, 0, 0);
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request = transferRequest(registration.registration_token, 0,
+                              static_cast<uint64_t>(UINT_MAX) + 1);
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request = transferRequest(registration.registration_token, 0,
+                              static_cast<uint64_t>(INT_MAX) + 1);
+    registry_->slots[registration.registration_token.handle].length =
+        static_cast<uint64_t>(INT_MAX) + 1;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    registry_->slots[registration.registration_token.handle].length = 4096;
+    request.offset = UINT64_MAX;
+    request.length = 2;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request = transferRequest(registration.registration_token, 0, 1);
+    request.device_address = UINT64_MAX;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request = transferRequest(registration.registration_token, 0, 1);
+    request.direction = VRTD_DMABUF_TRANSFER_H2C;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_UNSUPPORTED);
+    request = transferRequest(registration.registration_token, 0, 1);
+    request.direction = UINT32_MAX;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request = transferRequest(registration.registration_token, 0, 1);
+    request.flags = 1;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request.flags = 0;
+    request.reserved = 1;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    request = transferRequest(registration.registration_token, 0, 1);
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 2, &request, &lastTicket_),
+              VRTD_RET_STALE_REGISTRATION_TOKEN);
+    request.registration_token.generation++;
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_STALE_REGISTRATION_TOKEN);
+    EXPECT_EQ(unregisterBuffer(1, registration.registration_token),
+              VRTD_RET_OK);
+}
+
+TEST_F(RegistryTest, TransferRejectsOffsetPastRegisteredRange)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+
+    /* An offset beyond the registration leaves nothing for the length check
+     * to measure against, so it has to be refused on its own. */
+    auto request = transferRequest(registration.registration_token, 8192, 1);
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_),
+              VRTD_RET_INVALID_ARGUMENT);
+    EXPECT_EQ(backend_.transferCalls.load(), 0);
+
+    EXPECT_EQ(unregisterBuffer(1, registration.registration_token),
+              VRTD_RET_OK);
+}
+
+TEST_F(RegistryTest, TransferReportsShortAndFailedCompletion)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    vrtd_resp_dmabuf_transfer response{};
+
+    backend_.transferResult = 1024;
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    EXPECT_EQ(waitForTransfer(&response), VRTD_RET_TRANSFER_FAILED);
+    EXPECT_EQ(response.request_cookie, request.request_cookie);
+    EXPECT_EQ(response.bytes_completed, 1024u);
+
+    backend_.transferResult = -1;
+    backend_.transferError = EIO;
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    EXPECT_EQ(waitForTransfer(&response), VRTD_RET_TRANSFER_FAILED);
+    EXPECT_EQ(response.request_cookie, request.request_cookie);
+    EXPECT_EQ(response.bytes_completed, 0u);
+    EXPECT_EQ(unregisterBuffer(1, registration.registration_token),
+              VRTD_RET_OK);
+}
+
+TEST_F(RegistryTest, TransferRejectsImpossibleOverCompletion)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.transferResult = static_cast<ssize_t>(request.length + 1);
+
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    vrtd_resp_dmabuf_transfer response{};
+    EXPECT_EQ(waitForTransfer(&response), VRTD_RET_TRANSFER_FAILED);
+    EXPECT_EQ(response.bytes_completed, 0u);
+    EXPECT_EQ(unregisterBuffer(1, registration.registration_token),
+              VRTD_RET_OK);
+}
+
+struct TransferErrorCase {
+    int error;
+    uint16_t expected;
+};
+
+class RegistryTransferErrorTest :
+    public RegistryTest,
+    public testing::WithParamInterface<TransferErrorCase> {};
+
+TEST_P(RegistryTransferErrorTest, MapsTypedBackendErrors)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.transferError = GetParam().error;
+
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    vrtd_resp_dmabuf_transfer response{};
+    EXPECT_EQ(waitForTransfer(&response), GetParam().expected);
+    EXPECT_EQ(response.bytes_completed, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TransferErrors, RegistryTransferErrorTest,
+    testing::Values(
+        TransferErrorCase{ENODEV, VRTD_RET_NOEXIST},
+        TransferErrorCase{ENXIO, VRTD_RET_NOEXIST},
+        TransferErrorCase{EBUSY, VRTD_RET_BUSY},
+        TransferErrorCase{EOPNOTSUPP, VRTD_RET_UNSUPPORTED}));
+
+TEST_F(RegistryTest, TransferLaunchFailureLeavesRegistrationUsable)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.threadCreateFails = true;
+
+    EXPECT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_BUSY);
+    backend_.threadCreateFails = false;
+    EXPECT_EQ(unregisterBuffer(1, registration.registration_token),
+              VRTD_RET_OK);
+}
+
+TEST_F(RegistryTest, DisconnectDrainsTransferBeforeClosingRegistration)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.blockTransfer = true;
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    waitForBackend([this] { return backend_.transferEntered; },
+                   "disconnect transfer did not enter backend");
+
+    dmabuf_registry_revoke_owner(registry_, 1);
+    EXPECT_EQ(registry_->slots[registration.registration_token.handle].state,
+              DMABUF_REGISTRATION_TRANSFERRING);
+    {
+        std::lock_guard lock(backend_.mutex);
+        backend_.allowTransfer = true;
+    }
+    backend_.condition.notify_all();
+    auto end = deadline();
+    while (registry_->slots[registration.registration_token.handle].state !=
+               DMABUF_REGISTRATION_FREE &&
+           std::chrono::steady_clock::now() < end) {
+        dmabuf_registry_maintain(registry_);
+        sched_yield();
+    }
+    EXPECT_EQ(registry_->slots[registration.registration_token.handle].state,
+              DMABUF_REGISTRATION_FREE);
+}
+
+TEST_F(RegistryTimeoutTest, DeviceRemovalWaitsForTransfer)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.blockTransfer = true;
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    waitForBackend([this] { return backend_.transferEntered; },
+                   "removal transfer did not enter backend");
+
+    errno = 0;
+    EXPECT_EQ(dmabuf_registry_prepare_device_removal(
+                  registry_, &device_), -1);
+    EXPECT_EQ(errno, ETIMEDOUT);
+    {
+        std::lock_guard lock(backend_.mutex);
+        backend_.allowTransfer = true;
+    }
+    backend_.condition.notify_all();
+    auto end = deadline();
+    while (std::chrono::steady_clock::now() < end) {
+        if (dmabuf_registry_prepare_device_removal(
+                registry_, &device_) == 0)
+            return;
+        sched_yield();
+    }
+    FAIL() << "device removal did not drain transfer";
+}
+
+TEST_F(RegistryTimeoutTest, DeviceCleanupRetainsEndpointDuringTransfer)
+{
+    auto* target = static_cast<device*>(calloc(1, sizeof(device)));
+    ASSERT_NE(target, nullptr);
+    target->path = strdup("@transfer-ephemeral");
+    target->buffers = buffer_ptr_array_init();
+    target->dmabuf_registry = registry_;
+    target->dmabuf_import_endpoint =
+        dmabuf_import_endpoint_create(registry_, target->path);
+    ASSERT_NE(target->dmabuf_import_endpoint, nullptr);
+    int closesBefore = backend_.qdmaCloseCalls.load();
+    ASSERT_EQ(start(1, 0, 4096, target), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.blockTransfer = true;
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    waitForBackend([this] { return backend_.transferEntered; },
+                   "device cleanup transfer did not enter backend");
+
+    cleanup_device(target);
+    EXPECT_EQ(backend_.qdmaCloseCalls.load(), closesBefore);
+    {
+        std::lock_guard lock(backend_.mutex);
+        backend_.allowTransfer = true;
+    }
+    backend_.condition.notify_all();
+    auto end = deadline();
+    while (backend_.qdmaCloseCalls.load() == closesBefore &&
+           std::chrono::steady_clock::now() < end) {
+        dmabuf_registry_maintain(registry_);
+        sched_yield();
+    }
+    EXPECT_EQ(backend_.qdmaCloseCalls.load(), closesBefore + 1);
+}
+
+TEST_F(RegistryTest, ShutdownDrainsTransferAndDeferredClose)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    waitForBackend([this] { return backend_.activeThreads.load() == 0; },
+                   "transfer did not finish before shutdown");
+
+    EXPECT_EQ(cleanup_dmabuf_registry(registry_), 0);
+    registry_ = nullptr;
+}
+
+TEST_F(RegistryTimeoutTest, ShutdownTimeoutRetainsTransferOwnership)
+{
+    ASSERT_EQ(start(), VRTD_RET_OK);
+    vrtd_resp_dmabuf_register registration{};
+    ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
+    auto request = transferRequest(registration.registration_token);
+    backend_.blockTransfer = true;
+    ASSERT_EQ(dmabuf_registry_transfer_start(
+                  registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
+    waitForBackend([this] { return backend_.transferEntered; },
+                   "shutdown transfer did not enter backend");
+
+    errno = 0;
+    EXPECT_EQ(cleanup_dmabuf_registry(registry_), -1);
+    EXPECT_EQ(errno, ETIMEDOUT);
+    registry_ = nullptr;
 }
 
 TEST_F(RegistryTest, RegisterUsesPreboundDeviceEndpoint)

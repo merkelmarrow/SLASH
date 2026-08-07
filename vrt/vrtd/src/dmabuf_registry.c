@@ -20,12 +20,12 @@
 
 /**
  * @file dmabuf_registry.c
- * @brief Client-registered dma-buf ranges.
+ * @brief Client-registered dma-buf ranges and the card-to-host transfers into them.
  *
  * A client exports a dma-buf, sends the descriptor over SCM_RIGHTS and names a
  * range within it.  The registry imports that range into the device's QDMA
- * function and returns a token the client presents to name that registration
- * again.  Everything here runs on behalf of unprivileged clients that do not
+ * function and returns a token the client presents to ask for a transfer into
+ * it.  Everything here runs on behalf of unprivileged clients that do not
  * trust each other.
  *
  * ## Slots, tokens and generations
@@ -40,19 +40,25 @@
  *
  * ## Slot lifecycle
  *
- *   FREE -> REGISTERING -> IDLE -> CLOSING -> FREE
+ *   FREE -> REGISTERING -> IDLE -> TRANSFERRING -> IDLE -> CLOSING -> FREE
  *
- * REGISTERING and CLOSING each own exactly one job, so a slot never has more
- * than one outstanding.  ABANDONED holds a slot whose owner
+ * REGISTERING, TRANSFERRING and CLOSING each own exactly one job, so a slot
+ * never has more than one outstanding.  ABANDONED holds a slot whose owner
  * disconnected while its import was still running: the result is discarded
  * when it arrives and the slot is released then, since nothing may free a
  * descriptor the kernel is still importing.
  *
+ * A request naming a slot that already owns a job is answered @c VRTD_RET_BUSY.
+ * The socket path cannot produce one, since a connection holds at most one
+ * request in flight, but this is a library interface reachable from the tests
+ * and from device teardown, where the guard is what stops a second job
+ * overwriting the first one's pointer.
+ *
  * ## Threading
  *
  * Every entry point may be called from the event loop, and none of the work
- * this does is safe to run there: an import and even a close can block.
- * Each job therefore runs on its own detached thread, publishes
+ * this does is safe to run there: an import, a transfer and even a close can
+ * all block.  Each job therefore runs on its own detached thread, publishes
  * its result under the job's own lock, and raises the daemon's completion
  * signal so the loop comes back to collect it (completion.h explains why that
  * ordering cannot lose one).  The registry lock covers the slot table alone
@@ -124,6 +130,18 @@ struct dmabuf_import_job {
     enum slash_qdma_transfer_hint transfer_hint;
     bool done;
     bool abandoned;
+};
+
+struct dmabuf_transfer_job {
+    atomic_uint references;
+    struct dmabuf_task_group *task_group;
+    struct completion_signal *completion;
+    struct dmabuf_import_endpoint *endpoint;
+    int transfer_fd;
+    int buffer_fd;
+    struct vrtd_req_dmabuf_transfer request;
+    ssize_t bytes_completed;
+    atomic_bool done;
 };
 
 static void registration_advance(
@@ -205,12 +223,102 @@ static const struct dmabuf_registry_ops production_ops = {
         .get_fd = slash_qdma_qpair_get_fd,
         .stop = slash_qdma_qpair_stop,
         .del = slash_qdma_qpair_del,
+        .transfer = slash_qdma_qpair_transfer,
     },
     .buffer_import = slash_qdma_buffer_import,
     .fd_size = production_fd_size,
     .close_fd = close,
     .thread_create = pthread_create,
 };
+
+static void transfer_job_release(struct dmabuf_transfer_job *job)
+{
+    if (atomic_fetch_sub_explicit(&job->references, 1,
+                                  memory_order_acq_rel) != 1)
+        return;
+    if (job->buffer_fd >= 0)
+        (void)job->endpoint->ops.close_fd(job->buffer_fd);
+    dmabuf_import_endpoint_put(job->endpoint);
+    cleanup_completion_signal(job->completion);
+    free(job);
+}
+
+static void *transfer_job_run(void *arg)
+{
+    struct dmabuf_transfer_job *job = arg;
+    struct dmabuf_task_group *task_group = job->task_group;
+    /* Publishing the result hands the job to the event loop, which may free it
+     * from under us, so everything read afterwards is captured first. */
+    struct completion_signal *completion = job->completion;
+    ssize_t completed = job->endpoint->ops.qpair.transfer(
+        job->transfer_fd, job->buffer_fd, job->request.offset,
+        job->request.device_address, job->request.length,
+        SLASH_QDMA_XFER_C2H);
+
+    job->bytes_completed = completed < 0 ? -(errno ? errno : EIO) : completed;
+    atomic_store_explicit(&job->done, true, memory_order_release);
+    completion_signal_raise(completion);
+    transfer_job_release(job);
+    task_group_done(task_group);
+    return NULL;
+}
+
+static struct dmabuf_transfer_job *transfer_job_create(
+    struct dmabuf_registry *registry, struct dmabuf_registration *registration,
+    const struct vrtd_req_dmabuf_transfer *request)
+{
+    struct dmabuf_transfer_job *job = calloc(1, sizeof(*job));
+    pthread_attr_t attr;
+    pthread_t thread;
+    int result;
+
+    if (job == NULL)
+        return NULL;
+    job->task_group = registry->task_group;
+    job->completion = registry->completion;
+    completion_signal_get(job->completion);
+    job->endpoint = registration->endpoint;
+    dmabuf_import_endpoint_get(job->endpoint);
+    pthread_check(pthread_mutex_lock(&job->endpoint->lock));
+    job->transfer_fd = job->endpoint->transfer_fd;
+    pthread_check(pthread_mutex_unlock(&job->endpoint->lock));
+    if (job->transfer_fd < 0)
+        goto fail;
+    job->buffer_fd = registration->buffer_fd;
+    job->request = *request;
+    atomic_init(&job->references, 2);
+    atomic_init(&job->done, false);
+    if (pthread_attr_init(&attr) != 0)
+        goto fail;
+    result = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (result != 0) {
+        pthread_attr_destroy(&attr);
+        errno = result;
+        goto fail;
+    }
+    result = pthread_attr_setstacksize(&attr, 256 * 1024);
+    if (result != 0) {
+        pthread_attr_destroy(&attr);
+        errno = result;
+        goto fail;
+    }
+    task_group_start(job->task_group);
+    result = registry->ops.thread_create(
+        &thread, &attr, transfer_job_run, job);
+    pthread_attr_destroy(&attr);
+    if (result != 0) {
+        task_group_done(job->task_group);
+        errno = result;
+        goto fail;
+    }
+    registration->buffer_fd = -1;
+    return job;
+fail:
+    dmabuf_import_endpoint_put(job->endpoint);
+    cleanup_completion_signal(job->completion);
+    free(job);
+    return NULL;
+}
 
 static void import_job_release(struct dmabuf_import_job *job)
 {
@@ -467,6 +575,41 @@ static bool close_job_poll(struct dmabuf_close_job *job, int *error)
     return done;
 }
 
+static bool transfer_job_finish_locked(
+    struct dmabuf_registration *registration,
+    struct vrtd_resp_dmabuf_transfer *response, uint16_t *result)
+{
+    struct dmabuf_transfer_job *job = registration->transfer_job;
+    ssize_t completed;
+
+    if (!atomic_load_explicit(&job->done, memory_order_acquire))
+        return false;
+    completed = job->bytes_completed;
+    registration->buffer_fd = job->buffer_fd;
+    job->buffer_fd = -1;
+    registration->transfer_job = NULL;
+    registration->state = DMABUF_REGISTRATION_IDLE;
+    if (response != NULL) {
+        int error = completed < 0 ? -(int)completed : 0;
+
+        response->request_cookie = job->request.request_cookie;
+        response->bytes_completed =
+            completed < 0 || (uint64_t)completed > job->request.length ?
+                0 : (uint64_t)completed;
+        /* EIO from a transfer is the device refusing the DMA, which the client
+         * can retry, so it does not share the import path's answer for it. */
+        if (completed < 0)
+            *result = error == EIO ? VRTD_RET_TRANSFER_FAILED :
+                                      import_error_to_vrtd_ret(error);
+        else if ((uint64_t)completed != job->request.length)
+            *result = VRTD_RET_TRANSFER_FAILED;
+        else
+            *result = VRTD_RET_OK;
+    }
+    transfer_job_release(job);
+    return true;
+}
+
 static void registration_abandon_import_locked(
     struct dmabuf_registry *registry,
     struct dmabuf_registration *registration)
@@ -698,6 +841,14 @@ static void reap_orphaned_locked(struct dmabuf_registry *registry)
                 (void)registration_start_close_locked(
                     registry, registration, true);
             break;
+        case DMABUF_REGISTRATION_TRANSFERRING:
+            if (registration->owner_conn_id != 0)
+                break;
+            if (!transfer_job_finish_locked(registration, NULL, NULL))
+                break;
+            (void)registration_start_close_locked(
+                registry, registration, true);
+            break;
         case DMABUF_REGISTRATION_ABANDONED: {
             bool done;
 
@@ -748,6 +899,7 @@ struct dmabuf_registry *dmabuf_registry_create(
         !registry->ops.qdma_close || !registry->ops.qpair.add ||
         !registry->ops.qpair.start || !registry->ops.qpair.get_fd ||
         !registry->ops.qpair.stop || !registry->ops.qpair.del ||
+        !registry->ops.qpair.transfer ||
         !registry->ops.buffer_import || !registry->ops.fd_size ||
         !registry->ops.close_fd || !registry->ops.thread_create) {
         free(registry);
@@ -842,7 +994,8 @@ int cleanup_dmabuf_registry(struct dmabuf_registry *registry)
         } else if (registration->state == DMABUF_REGISTRATION_IDLE) {
             (void)registration_start_close_locked(
                 registry, registration, true);
-        } else if (registration->state == DMABUF_REGISTRATION_CLOSING) {
+        } else if (registration->state == DMABUF_REGISTRATION_TRANSFERRING ||
+                   registration->state == DMABUF_REGISTRATION_CLOSING) {
             /* A job already owns the slot, so orphan it and let the reaper
              * release it when that job finishes. */
             registration->owner_conn_id = 0;
@@ -880,6 +1033,10 @@ int cleanup_dmabuf_registry(struct dmabuf_registry *registry)
             registration_advance(registry, registration);
             close_job_release(job);
             continue;
+        }
+        if (registration->transfer_job != NULL) {
+            transfer_job_release(registration->transfer_job);
+            registration->transfer_job = NULL;
         }
         if (registration->buffer_fd >= 0)
             unscheduled_close = true;
@@ -1086,6 +1243,13 @@ uint16_t dmabuf_registry_unregister_start(
         return VRTD_RET_STALE_REGISTRATION_TOKEN;
     registry_lock(registry);
     registration = &registry->slots[registration_token.handle];
+    /* Already transferring, so the slot's job pointer is taken. See above. */
+    if (registration->state == DMABUF_REGISTRATION_TRANSFERRING &&
+        registration->generation == registration_token.generation &&
+        registration->owner_conn_id == owner_conn_id) {
+        registry_unlock(registry);
+        return VRTD_RET_BUSY;
+    }
     if (registration->state != DMABUF_REGISTRATION_IDLE ||
         registration->generation != registration_token.generation ||
         registration->owner_conn_id != owner_conn_id) {
@@ -1136,6 +1300,99 @@ uint16_t dmabuf_registry_unregister_poll(
     return error == 0 ? VRTD_RET_OK : VRTD_RET_INTERNAL_ERROR;
 }
 
+uint16_t dmabuf_registry_transfer_start(
+    struct dmabuf_registry *registry, uint64_t owner_conn_id,
+    const struct vrtd_req_dmabuf_transfer *request,
+    struct dmabuf_registry_ticket *ticket)
+{
+    struct dmabuf_registration *registration;
+    struct dmabuf_transfer_job *job;
+
+    if (registry == NULL || owner_conn_id == 0 || request == NULL ||
+        ticket == NULL || request->registration_token.reserved != 0 ||
+        request->registration_token.generation == 0 ||
+        request->registration_token.handle >= VRTD_DMABUF_MAX_REGISTRATIONS ||
+        request->flags != 0 || request->reserved != 0 || request->length == 0 ||
+        request->length > INT_MAX ||
+        request->offset > UINT64_MAX - request->length ||
+        request->device_address > UINT64_MAX - request->length)
+        return VRTD_RET_INVALID_ARGUMENT;
+    if (request->direction == VRTD_DMABUF_TRANSFER_H2C)
+        return VRTD_RET_UNSUPPORTED;
+    if (request->direction != VRTD_DMABUF_TRANSFER_C2H)
+        return VRTD_RET_INVALID_ARGUMENT;
+    registry_lock(registry);
+    registration = &registry->slots[request->registration_token.handle];
+    /* Already transferring, so the slot's job pointer is taken. See above. */
+    if (registration->state == DMABUF_REGISTRATION_TRANSFERRING &&
+        registration->generation == request->registration_token.generation &&
+        registration->owner_conn_id == owner_conn_id) {
+        registry_unlock(registry);
+        return VRTD_RET_BUSY;
+    }
+    if (registration->state != DMABUF_REGISTRATION_IDLE ||
+        registration->generation != request->registration_token.generation ||
+        registration->owner_conn_id != owner_conn_id) {
+        registry_unlock(registry);
+        return VRTD_RET_STALE_REGISTRATION_TOKEN;
+    }
+    if (request->offset > registration->length ||
+        request->length > registration->length - request->offset) {
+        registry_unlock(registry);
+        return VRTD_RET_INVALID_ARGUMENT;
+    }
+    int admission = atomic_load_explicit(
+        &registration->endpoint->admission, memory_order_acquire);
+    if (admission != ENDPOINT_ADMISSION_READY) {
+        registry_unlock(registry);
+        return admission == ENDPOINT_ADMISSION_QUIESCED ?
+               VRTD_RET_BUSY : VRTD_RET_UNSUPPORTED;
+    }
+    job = transfer_job_create(registry, registration, request);
+    if (job == NULL) {
+        registry_unlock(registry);
+        return VRTD_RET_BUSY;
+    }
+    registration->state = DMABUF_REGISTRATION_TRANSFERRING;
+    registration->transfer_job = job;
+    ticket->handle = request->registration_token.handle;
+    ticket->generation = request->registration_token.generation;
+    registry_unlock(registry);
+    return VRTD_RET_OK;
+}
+
+uint16_t dmabuf_registry_transfer_poll(
+    struct dmabuf_registry *registry, uint64_t owner_conn_id,
+    struct dmabuf_registry_ticket ticket, bool *done,
+    struct vrtd_resp_dmabuf_transfer *response)
+{
+    struct dmabuf_registration *registration;
+    uint16_t result;
+
+    if (done != NULL)
+        *done = false;
+    if (registry == NULL || owner_conn_id == 0 || done == NULL ||
+        response == NULL || ticket.handle >= VRTD_DMABUF_MAX_REGISTRATIONS ||
+        ticket.generation == 0)
+        return VRTD_RET_INVALID_ARGUMENT;
+    registry_lock(registry);
+    registration = &registry->slots[ticket.handle];
+    if (registration->state != DMABUF_REGISTRATION_TRANSFERRING ||
+        registration->generation != ticket.generation ||
+        registration->owner_conn_id != owner_conn_id) {
+        registry_unlock(registry);
+        *done = true;
+        return VRTD_RET_STALE_REGISTRATION_TOKEN;
+    }
+    if (!transfer_job_finish_locked(registration, response, &result)) {
+        registry_unlock(registry);
+        return VRTD_RET_OK;
+    }
+    registry_unlock(registry);
+    *done = true;
+    return result;
+}
+
 static void revoke_matching(struct dmabuf_registry *registry,
                             uint64_t owner_conn_id, struct device *device)
 {
@@ -1148,6 +1405,7 @@ static void revoke_matching(struct dmabuf_registry *registry,
 
             if ((registration->state != DMABUF_REGISTRATION_REGISTERING &&
                  registration->state != DMABUF_REGISTRATION_IDLE &&
+                 registration->state != DMABUF_REGISTRATION_TRANSFERRING &&
                  registration->state != DMABUF_REGISTRATION_CLOSING) ||
             (owner_conn_id != 0 &&
              registration->owner_conn_id != owner_conn_id) ||
@@ -1156,6 +1414,8 @@ static void revoke_matching(struct dmabuf_registry *registry,
             continue;
         if (registration->state == DMABUF_REGISTRATION_REGISTERING) {
             registration_abandon_import_locked(registry, registration);
+        } else if (registration->state == DMABUF_REGISTRATION_TRANSFERRING) {
+            registration->owner_conn_id = 0;
         } else if (registration->state == DMABUF_REGISTRATION_IDLE) {
             registration->owner_conn_id = 0;
             (void)registration_start_close_locked(

@@ -35,6 +35,7 @@
 struct device;
 struct dmabuf_import_job;
 struct dmabuf_close_job;
+struct dmabuf_transfer_job;
 
 #define VRTD_DMABUF_MAX_REGISTRATIONS 256u
 #define VRTD_DMABUF_DEFAULT_SESSION_REGISTRATIONS 64u
@@ -70,6 +71,7 @@ enum dmabuf_registration_state {
     DMABUF_REGISTRATION_FREE = 0,
     DMABUF_REGISTRATION_REGISTERING,
     DMABUF_REGISTRATION_IDLE,
+    DMABUF_REGISTRATION_TRANSFERRING,
     DMABUF_REGISTRATION_CLOSING,
     DMABUF_REGISTRATION_ABANDONED,
     DMABUF_REGISTRATION_RETIRED,
@@ -89,6 +91,7 @@ struct dmabuf_registration {
     enum slash_qdma_transfer_hint transfer_hint;
     int buffer_fd;
     struct dmabuf_import_job *job;
+    struct dmabuf_transfer_job *transfer_job;
     struct dmabuf_close_job *close_job;
 };
 
@@ -168,6 +171,14 @@ uint16_t dmabuf_registry_unregister_start(
 uint16_t dmabuf_registry_unregister_poll(
     struct dmabuf_registry *registry, uint64_t owner_conn_id,
     struct dmabuf_registry_ticket ticket, bool *done);
+uint16_t dmabuf_registry_transfer_start(
+    struct dmabuf_registry *registry, uint64_t owner_conn_id,
+    const struct vrtd_req_dmabuf_transfer *request,
+    struct dmabuf_registry_ticket *ticket);
+uint16_t dmabuf_registry_transfer_poll(
+    struct dmabuf_registry *registry, uint64_t owner_conn_id,
+    struct dmabuf_registry_ticket ticket, bool *done,
+    struct vrtd_resp_dmabuf_transfer *response);
 void dmabuf_registry_revoke_owner(struct dmabuf_registry *registry,
                                   uint64_t owner_conn_id);
 void dmabuf_registry_revoke_device(struct dmabuf_registry *registry,
