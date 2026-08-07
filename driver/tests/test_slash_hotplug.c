@@ -33,10 +33,13 @@
 #include <slash/uapi/slash_hotplug.h>
 
 #include <dirent.h>
+#include <linux/pci_regs.h>
 #include <stdio.h>
 
 #define NODE_RECOVERY_TIMEOUT_S 10
 #define SBR_SETTLE_SECONDS 7
+
+#define SYSFS_PCI_DEVICES_DIR "/sys/bus/pci/devices"
 
 /* ====================================================================
  * Accelerator discovery + verification
@@ -247,6 +250,35 @@ static int poll_slash_absent(const char *sysfs_basename, int timeout_s)
 		usleep(100000);
 	}
 	return -ETIMEDOUT;
+}
+
+/*
+ * Read COMMAND and BAR0 from a function's hardware config space.  Only the
+ * hardware registers show a reset that cleared them: the kernel's own copy of
+ * the assignment, and so the sysfs `resource` file, survives an SBR untouched.
+ */
+static int read_pci_command_and_bar0(const char *bdf, unsigned int *command_out,
+									 unsigned int *bar0_out)
+{
+	char path[256];
+	uint16_t command = 0;
+	uint32_t bar0 = 0;
+	ssize_t n_command, n_bar0;
+	int fd;
+
+	snprintf(path, sizeof(path), SYSFS_PCI_DEVICES_DIR "/%s/config", bdf);
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -errno;
+	n_command = pread(fd, &command, sizeof(command), PCI_COMMAND);
+	n_bar0 = pread(fd, &bar0, sizeof(bar0), PCI_BASE_ADDRESS_0);
+	close(fd);
+	if (n_command != (ssize_t)sizeof(command) || n_bar0 != (ssize_t)sizeof(bar0))
+		return -EIO;
+
+	*command_out = command;
+	*bar0_out = bar0;
+	return 0;
 }
 
 /* ====================================================================
@@ -727,6 +759,14 @@ TEST_F(hotplug, hotplug_size_below_struct_returns_einval)
 
 TEST_F(hotplug, full_sbr_cycle)
 {
+	const char *const bdfs[] = {self->accels[0].pf0_bdf,
+								self->accels[0].pf1_bdf,
+								self->accels[0].pf2_bdf};
+	unsigned int command = 0;
+	unsigned int bar0 = 0;
+	int err;
+	int i;
+
 	if (getenv("SLASH_TEST_DESTRUCTIVE") == NULL)
 		SKIP(return, "full board reset (~10 s); "
 					 "set SLASH_TEST_DESTRUCTIVE=1 to run");
@@ -753,6 +793,27 @@ TEST_F(hotplug, full_sbr_cycle)
 	EXPECT_EQ(0, poll_accelerators_present(self->accels, self->n_accels,
 										   NODE_RECOVERY_TIMEOUT_S))
 	TH_LOG("not all accelerators reappeared after SBR + RESCAN");
+
+	/*
+	 * The nodes coming back is not enough.  A function left with a cleared
+	 * config space keeps its driver and its /dev node, so it looks present
+	 * while every MMIO access returns all-ones.
+	 */
+	for (i = 0; i < (int)ARRAY_SIZE(bdfs); i++)
+	{
+		err = read_pci_command_and_bar0(bdfs[i], &command, &bar0);
+		ASSERT_EQ(0, err)
+		TH_LOG("%s: cannot read config space: %s", bdfs[i], strerror(-err));
+
+		EXPECT_NE(0u, bar0 & (unsigned int)PCI_BASE_ADDRESS_MEM_MASK)
+		TH_LOG("%s: BAR0 not reassigned after SBR + RESCAN (raw 0x%08x)",
+			   bdfs[i], bar0);
+
+		EXPECT_EQ(PCI_COMMAND_MEMORY, command & PCI_COMMAND_MEMORY)
+		TH_LOG("%s: memory decoding still off after SBR + RESCAN "
+			   "(COMMAND 0x%04x)",
+			   bdfs[i], command);
+	}
 }
 
 TEST_HARNESS_MAIN
