@@ -54,6 +54,7 @@ enum client_pending_dmabuf_op {
     CLIENT_DMABUF_NONE = 0,
     CLIENT_DMABUF_REGISTER,
     CLIENT_DMABUF_UNREGISTER,
+    CLIENT_DMABUF_TRANSFER,
 };
 
 /**

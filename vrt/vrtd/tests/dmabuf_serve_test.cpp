@@ -353,6 +353,24 @@ class DmabufProtocolTest : public ::testing::Test {
         return requestFor(state_.clients.d[0], sockets_[0], opcode, body, fd);
     }
 
+    /** Registers the export and returns a transfer request that would work. */
+    vrtd_req_dmabuf_transfer registeredTransfer() {
+        vrtd_req_dmabuf_register registerBody = {
+            .dev_number = 0,
+            .length = 4096,
+        };
+        auto registered = request(
+            VRTD_REQ_DMABUF_REGISTER, registerBody, exportFd_);
+        EXPECT_EQ(registered.header.ret, VRTD_RET_OK);
+        auto* response = reinterpret_cast<vrtd_resp_dmabuf_register*>(
+            registered.body.data());
+        return {
+            .direction = VRTD_DMABUF_TRANSFER_C2H,
+            .registration_token = response->registration_token,
+            .length = 4096,
+        };
+    }
+
     vrtd state_{};
     config config_{};
     device* device_ = nullptr;
@@ -392,6 +410,135 @@ TEST_F(DmabufProtocolTest, RegisterSurvivesExporterCloseAndUnregisters)
     EXPECT_EQ(unregisterResponse.header.ret, VRTD_RET_OK);
     EXPECT_EQ(state_.dmabuf_registry->slots[registration->registration_token.handle]
                   .state, DMABUF_REGISTRATION_FREE);
+}
+
+TEST_F(DmabufProtocolTest, TransferCompletesC2hIntoRegisteredRange)
+{
+    std::array<unsigned char, 8192> fill;
+    fill.fill(0xa5);
+    ASSERT_EQ(pwrite(exportFd_, fill.data(), fill.size(), 0),
+              static_cast<ssize_t>(fill.size()));
+    vrtd_req_dmabuf_register registerBody = {
+        .dev_number = 0,
+        .offset = 1024,
+        .length = 4096,
+    };
+    auto registered = request(
+        VRTD_REQ_DMABUF_REGISTER, registerBody, exportFd_);
+    ASSERT_EQ(registered.header.ret, VRTD_RET_OK);
+    auto* registration = reinterpret_cast<vrtd_resp_dmabuf_register*>(
+        registered.body.data());
+    vrtd_req_dmabuf_transfer transferBody = {
+        .direction = VRTD_DMABUF_TRANSFER_C2H,
+        .registration_token = registration->registration_token,
+        .offset = 256,
+        .length = 512,
+        .device_address = 0x4000,
+        .request_cookie = 0x123456789abcdef0,
+    };
+
+    auto transferred = request(VRTD_REQ_DMABUF_TRANSFER, transferBody);
+    ASSERT_EQ(transferred.header.ret, VRTD_RET_OK);
+    ASSERT_EQ(transferred.header.size, sizeof(vrtd_resp_dmabuf_transfer));
+    auto* completion = reinterpret_cast<vrtd_resp_dmabuf_transfer*>(
+        transferred.body.data());
+    EXPECT_EQ(completion->request_cookie, transferBody.request_cookie);
+    EXPECT_EQ(completion->bytes_completed, transferBody.length);
+    std::array<unsigned char, 514> result{};
+    ASSERT_EQ(pread(exportFd_, result.data(), result.size(), 1279),
+              static_cast<ssize_t>(result.size()));
+    EXPECT_EQ(result.front(), 0xa5);
+    EXPECT_TRUE(std::all_of(result.begin() + 1, result.end() - 1,
+                            [](unsigned char byte) { return byte == 0; }));
+    EXPECT_EQ(result.back(), 0xa5);
+
+    vrtd_req_dmabuf_unregister unregisterBody = {
+        .registration_token = registration->registration_token,
+    };
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_UNREGISTER, unregisterBody).header.ret,
+              VRTD_RET_OK);
+}
+
+TEST_F(DmabufProtocolTest, TransferRejectsMalformedRequests)
+{
+    vrtd_req_dmabuf_transfer transferBody = registeredTransfer();
+
+    transferBody.flags = 1;
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, transferBody).header.ret,
+              VRTD_RET_INVALID_ARGUMENT);
+    transferBody.flags = 0;
+    transferBody.reserved = 1;
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, transferBody).header.ret,
+              VRTD_RET_INVALID_ARGUMENT);
+    transferBody.reserved = 0;
+    struct {
+        vrtd_req_dmabuf_transfer request;
+        uint64_t trailing;
+    } oversized = {.request = transferBody};
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, oversized).header.ret,
+              VRTD_RET_BAD_REQUEST);
+}
+
+TEST_F(DmabufProtocolTest, TransferRejectsHostToCardDirection)
+{
+    vrtd_req_dmabuf_transfer transferBody = registeredTransfer();
+
+    transferBody.direction = VRTD_DMABUF_TRANSFER_H2C;
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, transferBody).header.ret,
+              VRTD_RET_UNSUPPORTED);
+}
+
+TEST_F(DmabufProtocolTest, TransferRejectsAnInjectedDescriptor)
+{
+    vrtd_req_dmabuf_transfer transferBody = registeredTransfer();
+
+    /* A transfer carries no descriptor, so one arriving with it is a request
+     * the daemon never asked for rather than a spare it can ignore. */
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, transferBody,
+                      exportFd_).header.ret,
+              VRTD_RET_BAD_REQUEST);
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, transferBody).header.ret,
+              VRTD_RET_OK);
+}
+
+TEST_F(DmabufProtocolTest, TransferRejectsAnotherConnectionsToken)
+{
+    vrtd_req_dmabuf_transfer transferBody = registeredTransfer();
+
+    int secondSockets[2] = {-1, -1};
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+                         secondSockets), 0);
+    auto* secondClient = static_cast<client*>(calloc(1, sizeof(client)));
+    ASSERT_NE(secondClient, nullptr);
+    secondClient->fd = secondSockets[1];
+    secondClient->in_fd = -1;
+    secondClient->uid = getuid();
+    secondClient->conn_id = 18;
+    secondClient->state = &state_;
+    secondClient->role = role_;
+    ASSERT_GE(sd_event_add_io(event_, &secondClient->event_source,
+                              secondClient->fd, EPOLLIN, on_client_io,
+                              secondClient), 0);
+    ASSERT_EQ(client_ptr_array_push_move(
+                  &state_.clients, &secondClient), 0);
+    auto foreign = requestFor(
+        state_.clients.d[1], secondSockets[0], VRTD_REQ_DMABUF_TRANSFER,
+        transferBody);
+    EXPECT_EQ(foreign.header.ret, VRTD_RET_STALE_REGISTRATION_TOKEN);
+    close(secondSockets[0]);
+}
+
+TEST_F(DmabufProtocolTest, TransferAfterUnregisterReportsStaleToken)
+{
+    vrtd_req_dmabuf_transfer transferBody = registeredTransfer();
+
+    vrtd_req_dmabuf_unregister unregisterBody = {
+        .registration_token = transferBody.registration_token,
+    };
+    ASSERT_EQ(request(VRTD_REQ_DMABUF_UNREGISTER, unregisterBody).header.ret,
+              VRTD_RET_OK);
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, transferBody).header.ret,
+              VRTD_RET_STALE_REGISTRATION_TOKEN);
 }
 
 TEST_F(DmabufProtocolTest, RejectsFlagsReservedAndMissingFd)
@@ -680,6 +827,33 @@ TEST_F(DmabufProtocolTest, DmabufRegistrationRequiresRawMemAccess)
     EXPECT_EQ(request(
                   VRTD_REQ_DMABUF_REGISTER, registerBody, exportFd_).header.ret,
               VRTD_RET_AUTH_ERROR);
+}
+
+TEST_F(DmabufProtocolTest, ExistingCapabilitySurvivesRoleInvalidation)
+{
+    vrtd_req_dmabuf_register registerBody = {
+        .dev_number = 0,
+        .length = 4096,
+    };
+    auto registered = request(
+        VRTD_REQ_DMABUF_REGISTER, registerBody, exportFd_);
+    ASSERT_EQ(registered.header.ret, VRTD_RET_OK);
+    auto* registration = reinterpret_cast<vrtd_resp_dmabuf_register*>(
+        registered.body.data());
+
+    role_->device_policies.d[0]->dmabuf = false;
+    role_->device_policies.d[0]->raw_mem_access = false;
+    EXPECT_EQ(request(
+                  VRTD_REQ_DMABUF_REGISTER, registerBody, exportFd_).header.ret,
+              VRTD_RET_AUTH_ERROR);
+
+    vrtd_req_dmabuf_transfer transferBody = {
+        .direction = VRTD_DMABUF_TRANSFER_C2H,
+        .registration_token = registration->registration_token,
+        .length = 4096,
+    };
+    EXPECT_EQ(request(VRTD_REQ_DMABUF_TRANSFER, transferBody).header.ret,
+              VRTD_RET_OK);
 }
 
 TEST_F(DmabufProtocolTest, RejectsUnauthorizedRegister)

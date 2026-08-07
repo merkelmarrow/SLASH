@@ -273,6 +273,13 @@ static uint16_t client_handle_request_dmabuf_unregister(
     struct vrtd_resp_dmabuf_unregister *resp_body,
     uint16_t *resp_size
 );
+static uint16_t client_handle_request_dmabuf_transfer(
+    struct client *client,
+    const struct vrtd_req_dmabuf_transfer *req_body,
+    uint16_t req_size,
+    struct vrtd_resp_dmabuf_transfer *resp_body,
+    uint16_t *resp_size
+);
 static uint16_t client_handle_request_design_write(
     struct client *client,
     const struct vrtd_req_design_write *req_body,
@@ -369,6 +376,7 @@ static const char *vrtd_opcode_to_string(uint16_t opcode)
     case VRTD_REQ_SET_SHELL_STATE:   return "SET_SHELL_STATE";
     case VRTD_REQ_DMABUF_REGISTER:   return "DMABUF_REGISTER";
     case VRTD_REQ_DMABUF_UNREGISTER: return "DMABUF_UNREGISTER";
+    case VRTD_REQ_DMABUF_TRANSFER:   return "DMABUF_TRANSFER";
     default:                         return "UNKNOWN";
     }
 }
@@ -1499,6 +1507,14 @@ static int client_handle_request(struct client *client)
             CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_unregister),
             &size);
         break;
+    case VRTD_REQ_DMABUF_TRANSFER:
+        resp_header->ret = client_handle_request_dmabuf_transfer(
+            client,
+            CLIENT_IN_BODY(*client, vrtd_req_dmabuf_transfer),
+            req_header->size,
+            CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_transfer),
+            &size);
+        break;
 
     default:
         LOG(LOG_WARNING, "Unknown opcode=%u from uid=%u conn_id=%llu",
@@ -1658,9 +1674,15 @@ static int client_finalize_pending_dmabuf(struct client *client)
         result = dmabuf_registry_register_poll(
             client->state->dmabuf_registry, client->conn_id, ticket, &done,
             body);
-    } else {
+    } else if (client->pending_dmabuf_op == CLIENT_DMABUF_UNREGISTER) {
         result = dmabuf_registry_unregister_poll(
             client->state->dmabuf_registry, client->conn_id, ticket, &done);
+    } else {
+        struct vrtd_resp_dmabuf_transfer *body =
+            CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_transfer);
+        result = dmabuf_registry_transfer_poll(
+            client->state->dmabuf_registry, client->conn_id, ticket, &done,
+            body);
     }
     if (!done)
         return 0;
@@ -1671,12 +1693,16 @@ static int client_finalize_pending_dmabuf(struct client *client)
     if (client->pending_dmabuf_op == CLIENT_DMABUF_REGISTER) {
         resp_header->size = result == VRTD_RET_OK ?
             sizeof(struct vrtd_resp_dmabuf_register) : 0;
-    } else {
+    } else if (client->pending_dmabuf_op == CLIENT_DMABUF_UNREGISTER) {
         struct vrtd_resp_dmabuf_unregister *body =
             CLIENT_OUT_BODY(*client, vrtd_resp_dmabuf_unregister);
         resp_header->size = result == VRTD_RET_OK ? sizeof(*body) : 0;
         if (result == VRTD_RET_OK)
             body->zero = 0;
+    } else {
+        resp_header->size =
+            result == VRTD_RET_OK || result == VRTD_RET_TRANSFER_FAILED ?
+                sizeof(struct vrtd_resp_dmabuf_transfer) : 0;
     }
     client->pending_dmabuf_op = CLIENT_DMABUF_NONE;
     client->have_request = false;
@@ -3645,6 +3671,30 @@ static uint16_t client_handle_request_dmabuf_unregister(
         req_body->registration_token, &ticket);
     if (ret == VRTD_RET_OK) {
         client->pending_dmabuf_op = CLIENT_DMABUF_UNREGISTER;
+        client->pending_dmabuf_handle = ticket.handle;
+        client->pending_dmabuf_generation = ticket.generation;
+    }
+    (void)resp_body;
+    return ret;
+}
+
+static uint16_t client_handle_request_dmabuf_transfer(
+    struct client *client,
+    const struct vrtd_req_dmabuf_transfer *req_body,
+    uint16_t req_size,
+    struct vrtd_resp_dmabuf_transfer *resp_body,
+    uint16_t *resp_size)
+{
+    struct dmabuf_registry_ticket ticket;
+    uint16_t ret;
+
+    *resp_size = 0;
+    if (req_size != sizeof(*req_body))
+        return VRTD_RET_BAD_REQUEST;
+    ret = dmabuf_registry_transfer_start(
+        client->state->dmabuf_registry, client->conn_id, req_body, &ticket);
+    if (ret == VRTD_RET_OK) {
+        client->pending_dmabuf_op = CLIENT_DMABUF_TRANSFER;
         client->pending_dmabuf_handle = ticket.handle;
         client->pending_dmabuf_generation = ticket.generation;
     }
