@@ -442,7 +442,14 @@ That is the form of cancellation the driver uses, and device removal already dep
 
 See `Xilinx/dma_ip_drivers issue 401 <https://github.com/Xilinx/dma_ip_drivers/issues/401>`_.
 
-The optional ``io_uring`` command remains asynchronous.
+A transfer that produces no completion for ten seconds is escalated: the driver stops the queue
+pair the sub-transfer was issued on, libqdma completes every request outstanding on that queue
+with ``ENXIO``, and the ioctl returns that error. This is not a timeout on the call. The caller is
+still only released once a real result for every sub-transfer has arrived, and the driver logs the
+qid, the direction and which sub-transfer stalled. The queue pair is left stopped, exactly as
+``Q_OP`` STOP leaves it, so fds and qids stay valid and ``Q_OP`` START makes it usable again.
+
+The optional ``io_uring`` command remains asynchronous, and the same escalation applies to it.
 
 Owned buffers may complete partially and return the number of bytes transferred.
 
@@ -478,6 +485,8 @@ The following errno values can be returned by ``read()`` and ``write()`` on the 
      - SGL allocation failure
    * - ``-EFAULT``
      - ``get_user_pages_fast`` returned fewer pages than needed (bad userspace buffer)
+   * - ``-ENXIO``
+     - No completion arrived for ten seconds, so the queue pair was stopped
    * - Other libqdma errors
      - Propagated from ``qdma_request_submit()``
 
@@ -915,6 +924,7 @@ across all sub-transfers is returned as the ``ioctl()`` return value (not as a s
 - ``-EINVAL`` — ``size``/``count`` invalid, bad ``qpair_index``/``direction``, a ``buf_fd`` that is not
   a SLASH buffer or belongs to another device, or an out-of-range / misaligned slice
 - ``-ENODEV`` — device shutting down or the requested direction is not enabled on the qpair
+- ``-ENXIO`` — no completion arrived for ten seconds, so the queue pair was stopped
 - Other negative errno from libqdma's ``qdma_request_submit()`` (the first sub-transfer error wins)
 
 An optional asynchronous form of this transfer is exposed via ``io_uring`` ``uring_cmd`` (opcode

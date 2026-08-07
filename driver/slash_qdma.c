@@ -72,6 +72,7 @@
 #include <linux/spinlock.h>
 #include <linux/stddef.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include <linux/anon_inodes.h>
 
@@ -3087,6 +3088,7 @@ static int slash_qdma_ioctl_buf_create_w(struct slash_qdma_dev *qdma_dev,
  * @released:       Completion signalled after the callback's final access.
  * @buf:            Kernel buffer the transfer references (one ref held).
  * @entry:          Queue pair selected during preparation and retained after claim.
+ * @qid:            ID of that queue pair, kept for log messages.
  * @qtype:          Queue direction selected by the transfer descriptor.
  * @claimed:        Whether qpair counters and a reference are held.
  * @device_active:  Whether device teardown must wait for backing cleanup.
@@ -3113,6 +3115,7 @@ struct slash_qdma_xfer_req {
     struct completion released;
     struct slash_qdma_buf *buf;
     struct slash_qdma_qpair_entry *entry;
+    u32 qid;
     enum queue_type_t qtype;
     bool claimed;
     bool device_active;
@@ -3208,6 +3211,7 @@ static void slash_qdma_xfer_submit(struct slash_qdma_dev *qdma_dev,
  * slash_qdma_xfer_prep() - Validate one sub-transfer and build its request.
  * @qdma_dev: QDMA device.
  * @entry:    Queue pair entry selected by the sub-transfer's qpair_index.
+ * @qid:      ID of that queue pair, recorded in @xr for log messages.
  * @desc:     User-supplied sub-transfer descriptor.
  * @xr:       [out] Receives a built (but not yet submitted) request, and a
  *            reference on the kernel buffer it targets.
@@ -3228,6 +3232,7 @@ static void slash_qdma_xfer_submit(struct slash_qdma_dev *qdma_dev,
  */
 static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
                                 struct slash_qdma_qpair_entry *entry,
+                                u32 qid,
                                 const struct slash_qdma_subxfer *desc,
                                 struct slash_qdma_xfer_req *xr)
 {
@@ -3314,6 +3319,7 @@ static int slash_qdma_xfer_prep(struct slash_qdma_dev *qdma_dev,
     }
     xr->buf = buf;
     xr->entry = entry;
+    xr->qid = qid;
     xr->qtype = qtype;
     xr->device_active = true;
     /*
@@ -3462,6 +3468,120 @@ out_unlock:
 }
 
 /**
+ * SLASH_QDMA_XFER_STALL_MSEC - Grace period before a stalled batch is escalated.
+ *
+ * Longer than any transfer this driver issues takes on a working fabric, and
+ * short enough that a dead one does not look like a hung process.  A fault
+ * threshold rather than a tuning knob, so not a module parameter.
+ */
+#define SLASH_QDMA_XFER_STALL_MSEC 10000
+
+/**
+ * struct slash_qdma_xfer_stall - Stall watchdog for one submitted batch.
+ * @work:     Delayed work, armed once the batch has claimed its queue pairs.
+ * @qdma_dev: Device owning those queue pairs.
+ * @xrs:      The batch's sub-transfers.
+ * @count:    Number of sub-transfers.
+ *
+ * The batch owner arms this after slash_qdma_xfer_claim_all() and cancels it
+ * with cancel_delayed_work_sync() once every result is in, before releasing
+ * anything the work could still read.
+ */
+struct slash_qdma_xfer_stall {
+    struct delayed_work work;
+    struct slash_qdma_dev *qdma_dev;
+    struct slash_qdma_xfer_req *xrs;
+    u32 count;
+};
+
+/*
+ * Make a stalled batch complete.  This bounds no wait: stopping the queue
+ * makes libqdma run fp_done for every request still outstanding on it, so
+ * each sub-transfer gets a terminal result and the waiters end the ordinary
+ * way.  The queue pair is left as the STOP ioctl leaves it, so recovery is a
+ * START and no fd or qid becomes invalid.
+ */
+static void slash_qdma_xfer_stall_work(struct work_struct *work)
+{
+    struct slash_qdma_xfer_stall *stall =
+        container_of(to_delayed_work(work), struct slash_qdma_xfer_stall, work);
+    struct slash_qdma_dev *qdma_dev = stall->qdma_dev;
+    u32 i;
+
+    /*
+     * Read side of the teardown lock, as every other libqdma caller takes it.
+     * A concurrent teardown holds it for writing and stops these queues itself,
+     * so waiting here for it to finish costs nothing: by then every result has
+     * been published and the loop below has nothing left to do.
+     */
+    down_read(&qdma_dev->submit_lock);
+
+    for (i = 0; i < stall->count; i++) {
+        struct slash_qdma_xfer_req *xr = &stall->xrs[i];
+        struct slash_qdma_qpair_entry *entry = xr->entry;
+        char errbuf[128] = {0};
+        unsigned long qdma_handle, qhndl;
+        int err;
+
+        if (!xr->claimed || atomic_read(&xr->terminal))
+            continue;
+
+        mutex_lock(&entry->lifecycle_lock);
+        mutex_lock(&qdma_dev->lock);
+        if (qdma_dev->hw_shutdown || !qdma_dev->have_qdma_handle ||
+            !slash_qdma_qhndl_is_valid(entry->qhndl[xr->qtype]) ||
+            atomic_read(&xr->terminal)) {
+            mutex_unlock(&qdma_dev->lock);
+            mutex_unlock(&entry->lifecycle_lock);
+            continue;
+        }
+        qdma_handle = qdma_dev->qdma_handle;
+        qhndl = entry->qhndl[xr->qtype];
+        entry->accepting_xfers = false;
+        slash_qdma_lifecycle_begin(&entry->xfer_state);
+        mutex_unlock(&qdma_dev->lock);
+
+        dev_err(&qdma_dev->pdev->dev,
+                "qdma: sub-transfer %u/%u on qid %u %s stalled %u ms, stopping the queue\n",
+                i, stall->count, xr->qid,
+                xr->qtype == Q_H2C ? "H2C" : "C2H",
+                SLASH_QDMA_XFER_STALL_MSEC);
+
+        /* Let any submission in flight land first, as the STOP ioctl does. */
+        wait_event(entry->xfer_wq,
+                   !slash_qdma_lifecycle_submitting(&entry->xfer_state));
+
+        err = qdma_queue_stop(qdma_handle, qhndl, errbuf, (int)sizeof(errbuf));
+        if (err)
+            dev_err(&qdma_dev->pdev->dev,
+                    "qdma: queue stop failed (qid=%u): %d (%s)\n",
+                    xr->qid, err, errbuf);
+
+        mutex_lock(&qdma_dev->lock);
+        if (slash_qdma_lifecycle_end(&entry->xfer_state))
+            wake_up_all(&entry->xfer_wq);
+        mutex_unlock(&qdma_dev->lock);
+        mutex_unlock(&entry->lifecycle_lock);
+    }
+
+    up_read(&qdma_dev->submit_lock);
+}
+
+/* Arm the watchdog for a batch that has claimed its queue pairs. */
+static void slash_qdma_xfer_stall_arm(struct slash_qdma_xfer_stall *stall,
+                                      struct slash_qdma_dev *qdma_dev,
+                                      struct slash_qdma_xfer_req *xrs,
+                                      u32 count)
+{
+    stall->qdma_dev = qdma_dev;
+    stall->xrs = xrs;
+    stall->count = count;
+    INIT_DELAYED_WORK(&stall->work, slash_qdma_xfer_stall_work);
+    schedule_delayed_work(&stall->work,
+                          msecs_to_jiffies(SLASH_QDMA_XFER_STALL_MSEC));
+}
+
+/**
  * slash_qdma_xfer_cleanup() - Drop resources held by a prepared sub-transfer.
  * @xr: Prepared transfer request.
  *
@@ -3542,6 +3662,7 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
     struct slash_qdma_dev *qdma_dev;
     struct slash_qdma_transfer req;
     struct slash_qdma_xfer_req *xrs;
+    struct slash_qdma_xfer_stall stall;
     __u32 user_size = 0;
     u32 count, i;
     u64 total = 0;
@@ -3582,7 +3703,8 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
             rv = -EINVAL;
         else
             rv = slash_qdma_xfer_prep(qdma_dev,
-                                      ctx->entries[d->qpair_index], d,
+                                      ctx->entries[d->qpair_index],
+                                      ctx->qids[d->qpair_index], d,
                                       &xrs[i]);
         if (rv) {
             while (i-- > 0)
@@ -3612,6 +3734,7 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
         kfree(xrs);
         return first_err;
     }
+    slash_qdma_xfer_stall_arm(&stall, qdma_dev, xrs, count);
     for (i = 0; i < count; i++)
         slash_qdma_xfer_submit(qdma_dev, &xrs[i]);
 
@@ -3620,13 +3743,18 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
     /*
      * libqdma owns each request until its callback has run, so these waits
      * cannot be abandoned on a signal without freeing memory that callback
-     * will still touch.  They hold no lock of ours, so a stalled completion is
-     * confined to this task.
+     * will still touch.  They are untimed for the same reason: the watchdog
+     * armed above makes the completion arrive, it does not let this task stop
+     * waiting for one.  The waits hold no lock of ours, so a stalled completion
+     * is confined to this task until then.
      */
     for (i = 0; i < count; i++)
         wait_for_completion(&xrs[i].done);
     for (i = 0; i < count; i++)
         wait_for_completion(&xrs[i].released);
+
+    /* Every result is in, so nothing below can race the watchdog. */
+    cancel_delayed_work_sync(&stall.work);
 
     for (i = 0; i < count; i++) {
         slash_qdma_xfer_apply_result(&xrs[i]);
@@ -3653,6 +3781,7 @@ static long slash_qdma_qpair_transfer(struct file *file, void __user *uarg)
  * @outstanding: Sub-transfers not yet completed plus one submission sentinel.
  *               The sentinel prevents inline callbacks from scheduling task
  *               work before the submission loop exits.
+ * @stall:       Watchdog covering the submitted batch.
  *
  * Heap-allocated for the lifetime of an asynchronous transfer; a pointer to it
  * is stashed in cmd->pdu so the completion task-work can recover it.
@@ -3662,6 +3791,7 @@ struct slash_qdma_uring_cmd_ctx {
     struct slash_qdma_xfer_req xrs[SLASH_QDMA_FD_MAX_QPAIRS];
     u32 count;
     atomic_t outstanding;
+    struct slash_qdma_xfer_stall stall;
 };
 
 static void slash_qdma_uring_cmd_complete(struct io_uring_cmd *cmd,
@@ -3700,6 +3830,9 @@ static void slash_qdma_uring_cmd_complete(struct io_uring_cmd *cmd,
     memcpy(&uc, cmd->pdu, sizeof(uc));
     for (i = 0; i < uc->count; i++)
         wait_for_completion(&uc->xrs[i].released);
+
+    /* Every result is in, so nothing below can race the watchdog. */
+    cancel_delayed_work_sync(&uc->stall.work);
 
     for (i = 0; i < uc->count; i++) {
         slash_qdma_xfer_apply_result(&uc->xrs[i]);
@@ -3785,7 +3918,8 @@ static int slash_qdma_qpair_uring_cmd(struct io_uring_cmd *cmd,
             rv = -EINVAL;
         else
             rv = slash_qdma_xfer_prep(qdma_dev,
-                                      ctx->entries[d->qpair_index], d,
+                                      ctx->entries[d->qpair_index],
+                                      ctx->qids[d->qpair_index], d,
                                       &uc->xrs[i]);
         if (rv) {
             while (i-- > 0)
@@ -3812,8 +3946,11 @@ static int slash_qdma_qpair_uring_cmd(struct io_uring_cmd *cmd,
     /*
      * Submit all sub-transfers asynchronously.  Completion (success or the
      * inline submit-failure path below) is funnelled through the outstanding
-     * counter so the CQE is posted exactly once from task-work.
+     * counter so the CQE is posted exactly once from task-work.  There is no
+     * waiter here that a timeout could be attached to, so the watchdog is what
+     * keeps a stalled batch from holding its CQE into ring teardown.
      */
+    slash_qdma_xfer_stall_arm(&uc->stall, qdma_dev, uc->xrs, count);
     for (i = 0; i < count; i++)
         slash_qdma_xfer_submit(qdma_dev, &uc->xrs[i]);
 
