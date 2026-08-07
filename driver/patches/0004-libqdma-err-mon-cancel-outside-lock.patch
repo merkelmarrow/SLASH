@@ -1,0 +1,45 @@
+SLASH local modification to the pinned QDMA submodule (libqdma).
+
+libqdma: cancel the error monitor outside err_lock
+
+qdma_device_offline() sets err_mon_cancel and then calls
+cancel_delayed_work_sync() with xdev->err_lock held. That is wrong twice over.
+cancel_delayed_work_sync() can sleep, so calling it in atomic context is never
+allowed. It also waits for a running qdma_err_mon() to return, and
+qdma_err_mon() takes the same err_lock as its first action, so if the work has
+already been entered when the offline path takes the lock, the work spins on
+err_lock while the offline path waits for the work and neither can proceed.
+
+Setting the flag under the lock and cancelling after dropping it is sufficient.
+err_mon_cancel is what stops the work rescheduling itself, and the unlock
+publishes it before the cancel begins, so the work either observes it and
+returns without rescheduling or has not started and is cancelled outright.
+
+The deployment kernel is built with CONFIG_DEBUG_ATOMIC_SLEEP=n, which is why
+the illegal sleep has gone unreported: a debug kernel would splat on every
+device offline, deadlock or not. The deadlock needs the error poll to be inside
+qdma_err_mon() at the moment a device goes offline, so it is load-dependent
+rather than reproducible on demand, and it is why SLASH cannot validate device
+removal against in-flight transfers without this patch.
+
+No upstream issue or pull request covers this at the time of writing.
+
+Generated against qdma_drv @ 03ac7f3 (pinned submodule commit).
+Applied automatically by driver/Makefile (libqdma-patches target, patch -p1).
+diff --git a/xdev.c b/xdev.c
+index 36e53a5..f92804c 100755
+--- a/xdev.c
++++ b/xdev.c
+@@ -738,8 +738,11 @@ int qdma_device_offline(struct pci_dev *pdev, unsigned long dev_hndl,
+ 		pr_debug("Cancelling delayed work");
+ 		spin_lock(&xdev->err_lock);
+ 		xdev->err_mon_cancel = 1;
+-		cancel_delayed_work_sync(&xdev->err_mon);
+ 		spin_unlock(&xdev->err_lock);
++		/* SLASH: this sleeps and can wait for a qdma_err_mon() already
++		 * spinning on err_lock, so it must run with the lock dropped.
++		 */
++		cancel_delayed_work_sync(&xdev->err_mon);
+ 	}
+ #endif
+ 
