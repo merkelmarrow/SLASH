@@ -957,17 +957,22 @@ Usage
 Full FPGA Reconfiguration (with secondary bus reset)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For a complete reconfiguration where the FPGA is fully reset, remove both PFs, assert a secondary bus
-reset, wait for FPGA re-initialization, then rescan:
+For a complete reconfiguration where the FPGA is fully reset, remove every function on the card,
+assert a secondary bus reset, wait for FPGA re-initialization, then rescan:
 
 .. code-block:: c
 
     struct slash_hotplug_device_request req = { .size = sizeof(req) };
 
-    /* Remove both PFs */
+    /*
+     * Remove every function, PF0 included.  The reset clears the config space of
+     * all of them and the rescan below only re-enumerates the ones removed here.
+     */
     snprintf(req.bdf, sizeof(req.bdf), "0000:61:00.1");
     ioctl(hp_fd, SLASH_HOTPLUG_IOCTL_REMOVE, &req);
     snprintf(req.bdf, sizeof(req.bdf), "0000:61:00.2");
+    ioctl(hp_fd, SLASH_HOTPLUG_IOCTL_REMOVE, &req);
+    snprintf(req.bdf, sizeof(req.bdf), "0000:61:00.0");
     ioctl(hp_fd, SLASH_HOTPLUG_IOCTL_REMOVE, &req);
 
     /* Assert SBR (blocks ~1 s internally for link retraining) */
@@ -1104,11 +1109,20 @@ after the call returns before rescanning.
   locate the upstream bridge
 - The endpoint device may have been removed before calling; the kernel resolves the bridge via the
   bus number, which persists after endpoint removal
+- Every function that has to come back addressable must be removed beforehand, whether or not it
+  is being reconfigured, and the bus rescanned afterwards. The reset clears the config space of
+  every endpoint under the bridge and ``RESCAN`` only re-enumerates functions that were removed,
+  so a function left in place keeps its driver and its ``/dev`` node while its BAR stays zeroed
+  and every MMIO read to it returns all-ones. On a SLASH card that means removing PF0 as well as
+  PF1 and PF2, because PF0 carries the management interface.
 
 **Postconditions:**
 
-- Bridge config space is saved, ``PCI_BRIDGE_CTL_BUS_RESET`` is asserted for at least 2 ms,
-  deasserted, and config space is restored.
+- ``PCI_BRIDGE_CTL_BUS_RESET`` is asserted for at least 2 ms and then deasserted. No config space
+  is saved or restored.
+- Every endpoint under the bridge is left with its config space cleared: BAR base bits read back
+  as zero and memory decoding is disabled in ``COMMAND``. Removed functions regain a working
+  configuration when the bus is rescanned.
 - The ioctl sleeps 1000 ms for PCIe link retraining before returning.
 - The PCIe link is retrained; the FPGA may still be initializing after return.
 
