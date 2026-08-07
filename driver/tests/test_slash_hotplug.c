@@ -735,7 +735,14 @@ TEST_F(hotplug, full_sbr_cycle)
 							  self->accels[0].pf1_bdf));
 	ASSERT_EQ(0, hp_ioctl_bdf(self->hp_fd, SLASH_HOTPLUG_IOCTL_REMOVE,
 							  self->accels[0].pf2_bdf));
+	/*
+	 * PF0 as well: the rescan below can only re-enumerate functions removed
+	 * here, and the reset leaves the rest with a zeroed BAR.
+	 */
+	ASSERT_EQ(0, hp_ioctl_bdf(self->hp_fd, SLASH_HOTPLUG_IOCTL_REMOVE,
+							  self->accels[0].pf0_bdf));
 
+	/* The bridge is resolved from the bus number, so PF0 need not be present. */
 	ASSERT_EQ(0, hp_ioctl_bdf(self->hp_fd, SLASH_HOTPLUG_IOCTL_TOGGLE_SBR,
 							  self->accels[0].pf0_bdf));
 
