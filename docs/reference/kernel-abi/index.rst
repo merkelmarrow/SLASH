@@ -434,7 +434,11 @@ The qpair fd does **not** support ``read``, ``write``, ``pread``, ``pwrite``, ``
 offset 0).
 
 Transfer ioctls block uninterruptibly until completion and do not time out. This is because
-libqdma's timeout mechanism is unsafe.
+libqdma's per-request timeout is not a cancellation: on expiry it unlinks the request and returns
+an error while the engine is still fetching the descriptors, so a late completion writes into
+whatever the memory has become by then. Cancelling a whole queue is safe, because stopping it
+completes every outstanding request through the driver's callback and clears the queue context.
+That is the form of cancellation the driver uses, and device removal already depends on it.
 
 See `Xilinx/dma_ip_drivers issue 401 <https://github.com/Xilinx/dma_ip_drivers/issues/401>`_.
 

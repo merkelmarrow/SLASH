@@ -3387,9 +3387,14 @@ out_unlock:
     xr->qreq.ep_addr = (u64)desc->dev_addr;
     xr->qreq.count = (unsigned int)desc->length;
     /*
-     * A libqdma timeout or interrupted wait abandons software ownership
-     * without cancelling hardware, so a late completion can be attributed
-     * to the next request. See https://github.com/Xilinx/dma_ip_drivers/issues/401.
+     * libqdma's per-request timeout is not a cancellation.  On expiry
+     * qdma_request_wait_for_cmpl() does list_del(&cb->list) and returns
+     * -EIO without touching the engine, which keeps fetching the
+     * descriptors, so a late completion can be attributed to the next
+     * request.  Cancelling a whole queue is the safe form, because
+     * qdma_queue_stop() completes every outstanding request through
+     * fp_done and clears the queue context.
+     * See https://github.com/Xilinx/dma_ip_drivers/issues/401.
      */
     xr->qreq.timeout_ms = 0;
     xr->qreq.fp_done = slash_qdma_xfer_done;
