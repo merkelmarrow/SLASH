@@ -228,7 +228,12 @@ static int slash_hotplug_handle_remove(const char *bdf)
  *   4. Deassert SBR (clear the BUS_RESET bit).
  *
  * The caller is responsible for waiting an appropriate settle time
- * after this ioctl returns before rescanning the bus.
+ * after this ioctl returns before rescanning the bus.  The reset also
+ * clears the config space of every endpoint under the bridge, and only
+ * functions that were removed beforehand get re-enumerated by the
+ * rescan.  So remove every function that has to come back addressable
+ * before calling this, not just the ones being reconfigured: one left
+ * in place keeps its driver, its /dev node and a zeroed BAR.
  *
  * Bridge resolution:
  *   The endpoint is typically removed before SBR is toggled, so we
@@ -276,10 +281,17 @@ static int slash_hotplug_handle_toggle_sbr(const char *bdf)
             pci_name(bridge), bus_nr);
 
     /*
-     * pci_bridge_secondary_bus_reset() saves and restores bridge config
-     * space (memory windows, bus numbers, ACS, ARI) and holds the proper
-     * PCI slot lock.  This is essential for root ports whose memory-window
-     * configuration would otherwise be lost after an SBR.
+     * pci_bridge_secondary_bus_reset() toggles the bridge's SBR bit and waits
+     * for the secondary bus to be accessible again.  It saves and restores
+     * nothing.  The bridge's own windows survive because an SBR resets what is
+     * below the bridge rather than the bridge itself, but every endpoint under
+     * it comes out with its config space cleared: BARs read back zero and
+     * memory decoding is off.  Hence the caller obligation documented above.
+     *
+     * pci_reset_bus() is the API that saves and restores child config space,
+     * via pci_bus_save_and_disable_locked() and pci_bus_restore_locked().  It
+     * is not used here because this ioctl is a bare SBR by contract and its
+     * callers do the remove and rescan themselves.
      *
      * Available since kernel 5.9; guaranteed present on our minimum targets
      * (RHEL 9 / Ubuntu 22.04, both ship kernel >= 5.14).
