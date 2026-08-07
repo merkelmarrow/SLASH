@@ -129,6 +129,9 @@ enum vrtd_opcode {
     /** Revoke a session-scoped dma-buf registration. */
     VRTD_REQ_DMABUF_UNREGISTER,
 
+    /** Transfer device data into a registered dma-buf range. */
+    VRTD_REQ_DMABUF_TRANSFER,
+
     /* Not an opcode. Bounds a walk over the whole set. */
     VRTD_OPCODE_COUNT,
 };
@@ -155,14 +158,20 @@ enum vrtd_ret {
     VRTD_RET_UNSUPPORTED, ///< Requested operation is unsupported.
     VRTD_RET_STALE_REGISTRATION_TOKEN, ///< Registration token is stale or belongs to another session.
     VRTD_RET_QUOTA_EXCEEDED, ///< Session dma-buf registration quota exceeded.
+    VRTD_RET_TRANSFER_FAILED, ///< DMA transfer failed; response reports known completed bytes.
 
     /* Highest code the server may send, so a client-local code added below
      * cannot be mistaken for one.  A new server code has to extend this run
      * rather than be appended after it, or the client will reject every reply
      * carrying it.  Aliases the last such code, so no value shifts. */
-    VRTD_RET_WIRE_MAX = VRTD_RET_QUOTA_EXCEEDED,
+    VRTD_RET_WIRE_MAX = VRTD_RET_TRANSFER_FAILED,
 
     VRTD_RET_RESPONSE_MISMATCH, ///< A reply answered an earlier request, so the connection was shut down. This code will not be returned on the wire.
+};
+
+enum vrtd_dmabuf_transfer_direction {
+    VRTD_DMABUF_TRANSFER_H2C = 1,
+    VRTD_DMABUF_TRANSFER_C2H = 2,
 };
 
 struct vrtd_dmabuf_registration_token {
@@ -199,6 +208,22 @@ struct vrtd_resp_dmabuf_unregister {
     uint8_t zero;
 } __attribute__((packed));
 
+struct vrtd_req_dmabuf_transfer {
+    uint32_t flags; ///< Reserved; must be zero.
+    uint32_t direction; ///< One of enum vrtd_dmabuf_transfer_direction.
+    struct vrtd_dmabuf_registration_token registration_token; ///< Opaque registration capability.
+    uint64_t offset; ///< Byte offset within the registered range.
+    uint64_t length; ///< Exact non-zero transfer length.
+    uint64_t device_address; ///< Device-side source or destination address.
+    uint64_t request_cookie; ///< Opaque client value echoed in the response.
+    uint64_t reserved; ///< Reserved; must be zero.
+} __attribute__((packed));
+
+struct vrtd_resp_dmabuf_transfer {
+    uint64_t request_cookie; ///< Request cookie echoed unchanged.
+    uint64_t bytes_completed; ///< Exact number of bytes completed.
+} __attribute__((packed));
+
 /*
  * These messages are packed and built from fixed width types, so their total
  * size changes whenever a field is added, removed or resized, and field offsets
@@ -215,6 +240,15 @@ static_assert(sizeof(struct vrtd_req_dmabuf_unregister) == 32,
               "dma-buf unregister request wire size");
 static_assert(sizeof(struct vrtd_resp_dmabuf_unregister) == 1,
               "dma-buf unregister response wire size");
+static_assert(sizeof(struct vrtd_req_dmabuf_transfer) == 64,
+              "dma-buf transfer request wire size");
+static_assert(sizeof(struct vrtd_resp_dmabuf_transfer) == 16,
+              "dma-buf transfer response wire size");
+/* Values, unlike offsets, do not follow from the declarations above. */
+static_assert(VRTD_DMABUF_TRANSFER_H2C == 1,
+              "dma-buf H2C direction wire value");
+static_assert(VRTD_DMABUF_TRANSFER_C2H == 2,
+              "dma-buf C2H direction wire value");
 
 /**
  * @brief Allocation types for buffer requests.

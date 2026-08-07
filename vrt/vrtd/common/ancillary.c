@@ -181,6 +181,7 @@ static const size_t response_sizes[] = {
     [VRTD_REQ_SET_SHELL_STATE] = sizeof(struct vrtd_resp_set_shell_state),
     [VRTD_REQ_DMABUF_REGISTER] = sizeof(struct vrtd_resp_dmabuf_register),
     [VRTD_REQ_DMABUF_UNREGISTER] = sizeof(struct vrtd_resp_dmabuf_unregister),
+    [VRTD_REQ_DMABUF_TRANSFER] = sizeof(struct vrtd_resp_dmabuf_transfer),
 };
 
 /*
