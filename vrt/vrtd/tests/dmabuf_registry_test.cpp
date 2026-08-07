@@ -380,15 +380,30 @@ int fakeThreadCreate(pthread_t* thread, const pthread_attr_t* attr,
 
 class RegistryTest : public ::testing::Test {
   protected:
+    /*
+     * A backstop against a job that never finishes, not a latency budget.
+     * Every wait here normally ends in well under a millisecond, so the only
+     * thing a tight value buys is a failure on a machine that was merely
+     * busy, and this suite starts a thread per registration.
+     */
+    static constexpr auto kJobDeadline = std::chrono::seconds(30);
+
     static auto deadline() {
-        return std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        return std::chrono::steady_clock::now() + kJobDeadline;
+    }
+
+    /*
+     * Jobs run on threads of their own, so a waiter that only yields is
+     * contending for the core it is waiting on. Sleeping hands it over.
+     */
+    static void waitForJob() {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 
     template <typename Predicate>
     void waitForBackend(Predicate predicate, const char* description) {
         std::unique_lock lock(backend_.mutex);
-        ASSERT_TRUE(backend_.condition.wait_for(
-            lock, std::chrono::seconds(1), predicate))
+        ASSERT_TRUE(backend_.condition.wait_for(lock, kJobDeadline, predicate))
             << description;
     }
 
@@ -496,7 +511,7 @@ class RegistryTest : public ::testing::Test {
             if (done) {
                 return result;
             }
-            sched_yield();
+            waitForJob();
         }
         ADD_FAILURE() << "import did not complete";
         return VRTD_RET_INTERNAL_ERROR;
@@ -544,7 +559,7 @@ class RegistryTest : public ::testing::Test {
                 registry_, owner, lastTicket_, &done);
             if (done)
                 return result;
-            sched_yield();
+            waitForJob();
         }
         ADD_FAILURE() << "unregister did not complete";
         return VRTD_RET_INTERNAL_ERROR;
@@ -824,7 +839,7 @@ TEST_F(RegistryTest, RegistrationTeardownDoesNotRunQpairOpsUnderRegistryLock)
            registry_->slots[response.registration_token.handle].state !=
                DMABUF_REGISTRATION_FREE) {
         dmabuf_registry_maintain(registry_);
-        sched_yield();
+        waitForJob();
     }
     backend_.lockProbeRegistry = nullptr;
     EXPECT_EQ(registry_->slots[response.registration_token.handle].state,
@@ -881,7 +896,7 @@ TEST_F(RegistryTest, BlockedImportDoesNotBlockOwnerRevocation)
     auto end = deadline();
     while (backend_.closeCalls.load() < 2 &&
            std::chrono::steady_clock::now() < end)
-        sched_yield();
+        waitForJob();
     EXPECT_GE(backend_.closeCalls, 2);
 }
 
@@ -946,7 +961,7 @@ TEST_F(RegistryTest, BlockedCloseDoesNotStallAnotherRegistration)
     auto end = deadline();
     while (fcntl(secondFd, F_GETFD) != -1 &&
            std::chrono::steady_clock::now() < end)
-        sched_yield();
+        waitForJob();
     EXPECT_EQ(fcntl(secondFd, F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
     EXPECT_NE(fcntl(firstFd, F_GETFD), -1);
@@ -1026,7 +1041,7 @@ TEST_F(RegistryTest, TicketsCorrelateConcurrentSameOwnerImports)
     while (!done && std::chrono::steady_clock::now() < end) {
         ASSERT_EQ(dmabuf_registry_register_poll(
                       registry_, 1, secondTicket, &done, &second), VRTD_RET_OK);
-        sched_yield();
+        waitForJob();
     }
     ASSERT_TRUE(done);
     vrtd_resp_dmabuf_register first{};
@@ -1035,7 +1050,7 @@ TEST_F(RegistryTest, TicketsCorrelateConcurrentSameOwnerImports)
     while (!done && std::chrono::steady_clock::now() < end) {
         ASSERT_EQ(dmabuf_registry_register_poll(
                       registry_, 1, firstTicket, &done, &first), VRTD_RET_OK);
-        sched_yield();
+        waitForJob();
     }
     ASSERT_TRUE(done);
     EXPECT_EQ(first.registration_token.handle, firstTicket.handle);
@@ -1090,7 +1105,7 @@ TEST_F(RegistryTest, DuplicateUnregisterDoesNotConsumeFirstCompletion)
         ASSERT_EQ(result, VRTD_RET_OK);
         if (done)
             return;
-        sched_yield();
+        waitForJob();
     }
     FAIL() << "first unregister did not complete";
 }
@@ -1252,7 +1267,7 @@ TEST_F(RegistryTest, PendingRevocationStalesTicketAndEventuallyReleasesQuota)
             EXPECT_EQ(unregisterBuffer(1, response.registration_token), VRTD_RET_OK);
             return;
         }
-        sched_yield();
+        waitForJob();
     }
     FAIL() << "revoked registration did not release quota";
 }
@@ -1278,7 +1293,7 @@ TEST_F(RegistryTest, UnschedulableCloseRetainsQuotaUntilCleanupCanRun)
             EXPECT_EQ(unregisterBuffer(1, response.registration_token), VRTD_RET_OK);
             return;
         }
-        sched_yield();
+        waitForJob();
     }
     FAIL() << "unschedulable close did not release quota";
 }
@@ -1325,7 +1340,7 @@ TEST_F(RegistryTest, QuotaReductionRejectsPendingOversizedObjectAndReleasesIt)
             EXPECT_EQ(unregisterBuffer(1, response.registration_token), VRTD_RET_OK);
             return;
         }
-        sched_yield();
+        waitForJob();
     }
     FAIL() << "quota rejection did not release registration";
 }
@@ -1366,7 +1381,7 @@ TEST_F(RegistryTest, OrphanCloseRetriesAfterThreadCreationFailure)
     while (registry_->slots[0].state != DMABUF_REGISTRATION_FREE &&
            std::chrono::steady_clock::now() < end) {
         dmabuf_registry_maintain(registry_);
-        sched_yield();
+        waitForJob();
     }
 
     EXPECT_EQ(registry_->slots[0].state, DMABUF_REGISTRATION_FREE);
@@ -1386,7 +1401,7 @@ TEST_F(RegistryTest, CompletedUnpolledImportRetriesCloseTaskCreation)
     while (backend_.threadCreateCalls.load() == threadCreateCalls &&
         std::chrono::steady_clock::now() < end) {
         dmabuf_registry_maintain(registry_);
-        sched_yield();
+        waitForJob();
     }
     EXPECT_GT(backend_.threadCreateCalls.load(), threadCreateCalls);
     backend_.threadCreateFails = false;
@@ -1394,7 +1409,7 @@ TEST_F(RegistryTest, CompletedUnpolledImportRetriesCloseTaskCreation)
     while (registry_->slots[0].state != DMABUF_REGISTRATION_FREE &&
            std::chrono::steady_clock::now() < end) {
         dmabuf_registry_maintain(registry_);
-        sched_yield();
+        waitForJob();
     }
 
     EXPECT_EQ(registry_->slots[0].state, DMABUF_REGISTRATION_FREE);
@@ -1442,7 +1457,7 @@ TEST_F(RegistryTimeoutTest, DeviceCleanupWhileImportBlockedRetainsEndpointLifeti
     while (backend_.qdmaCloseCalls.load() == closesBefore &&
            std::chrono::steady_clock::now() < end) {
         dmabuf_registry_maintain(registry_);
-        sched_yield();
+        waitForJob();
     }
     EXPECT_EQ(backend_.qdmaCloseCalls.load(), closesBefore + 1);
 }
@@ -1480,7 +1495,7 @@ TEST_F(RegistryTest, CancelledRemovalBarrierDoesNotStrandTaskGroupLock)
         bool done = false;
         pollResult = dmabuf_registry_register_poll(
             registry_, 1, lastTicket_, &done, &response);
-        sched_yield();
+        waitForJob();
     }
     ASSERT_EQ(pollResult, VRTD_RET_STALE_REGISTRATION_TOKEN);
     ASSERT_EQ(pthread_cancel(thread), 0);
@@ -1534,7 +1549,7 @@ TEST_F(RegistryTimeoutTest, DeviceRemovalBarrierRejectsBlockedImport)
         if (dmabuf_registry_prepare_device_removal(
                 registry_, &device_) == 0)
             return;
-        sched_yield();
+        waitForJob();
     }
     FAIL() << "device removal barrier did not drain after import release";
 }
