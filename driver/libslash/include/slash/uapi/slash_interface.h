@@ -141,14 +141,15 @@ struct slash_ioctl_device_info {
 /**
  * @brief Query QDMA subsystem capabilities.
  *
- * \@caps is reserved for future use; the kernel currently sets it to 0.
+ * \@msix_qvecs, \@vf_max and \@caps are reserved for future use. The kernel
+ * currently sets them to 0.
  */
 struct slash_qdma_info {
     __u32 size;          /**< Struct size for ABI versioning. */
 
     /* Kernel to userspace */
     char bdf[SLASH_PCI_BDF_LEN]; /**< [out] Full PF1 PCI BDF string, NUL-terminated. */
-    __u32 qsets_max;     /**< [out] Maximum number of queue sets the hardware supports. */
+    __u32 qsets_max;     /**< [out] Maximum number of queue pairs the driver will allocate. */
     __u32 msix_qvecs;    /**< [out] Number of MSI-X vectors available for queues. */
     __u32 vf_max;        /**< [out] Maximum number of virtual functions. */
     __u32 caps;          /**< [out] Capability bitmask. */

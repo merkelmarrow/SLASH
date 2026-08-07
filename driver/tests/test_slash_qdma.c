@@ -160,6 +160,10 @@ TEST_F(qdma, query_info)
 	TH_LOG("bad QDMA BDF '%s'", info.bdf);
 	EXPECT_EQ('1', info.bdf[11])
 	TH_LOG("QDMA INFO must report the full PF1 BDF, got '%s'", info.bdf);
+
+	/* A caller sizing its queue-pair table from this field allocates
+	 * nothing at all if the driver reports zero. */
+	EXPECT_NE(0u, info.qsets_max);
 }
 
 TEST_F(qdma, device_node_identity_matches_sysfs_and_fd)

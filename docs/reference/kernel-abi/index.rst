@@ -538,8 +538,9 @@ flag set) or the QDMA handle is not open.
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Queries the QDMA device's PCI identity and capabilities. ``bdf`` is always the full PF1 BDF and can
-be matched with a control device by comparing the ``DDDD:BB:SS`` board portion. The capability
-fields are reserved for future reporting and are currently zero.
+be matched with a control device by comparing the ``DDDD:BB:SS`` board portion. Of the capability
+fields only ``qsets_max`` is reported. The remaining output fields are placeholders for future
+capability reporting and read zero.
 
 **Interface:**
 
@@ -550,7 +551,7 @@ fields are reserved for future reporting and are currently zero.
     struct slash_qdma_info {
         __u32 size;                   /* [in/out] ABI version */
         char  bdf[SLASH_PCI_BDF_LEN]; /* [out] Full PF1 BDF, e.g. "0000:61:00.1" */
-        __u32 qsets_max;              /* [out] Max queue sets (currently 0) */
+        __u32 qsets_max;              /* [out] Max queue pairs the driver will allocate */
         __u32 msix_qvecs;             /* [out] Queue MSI-X vectors (currently 0) */
         __u32 vf_max;                 /* [out] Max VFs (currently 0) */
         __u32 caps;                   /* [out] Capability bitmask (currently 0) */
@@ -567,8 +568,8 @@ fields are reserved for future reporting and are currently zero.
 **Postconditions:**
 
 - ``bdf`` is a NUL-terminated ``DDDD:BB:SS.1`` string with the full PCI domain.
-- ``qsets_max``, ``msix_qvecs``, ``vf_max``, and ``caps`` are set to 0 in the current
-  implementation.
+- ``qsets_max`` is the number of queue pairs the driver will allocate, so every ``qid`` returned by
+  ``SLASH_QDMA_IOCTL_QPAIR_ADD`` is below it. The other output fields are set to 0.
 - The output is truncated to ``min(size, sizeof(struct))`` bytes. Fields whose tail lies beyond
   the user-supplied ``size`` are not written; the corresponding bytes in the user buffer are left
   untouched.

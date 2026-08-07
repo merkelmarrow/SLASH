@@ -1849,15 +1849,15 @@ static int slash_qdma_ioctl_info_w(struct slash_qdma_dev *qdma_dev,
  * @qdma_dev:  QDMA device whose PF1 identity is reported.
  * @qdma_info: [out] Structure to fill with capability data.
  *
- * Currently returns zeroes for all fields.  This is a placeholder for
- * future capability reporting (e.g., querying qdma_device_capabilities).
+ * Reports the queue-pair limit callers have to size their own tables against.
+ * The remaining fields have no source in this driver yet and stay zero.
  */
 static void slash_qdma_ioctl_info(struct slash_qdma_dev *qdma_dev,
                                   struct slash_qdma_info *qdma_info)
 {
     strscpy(qdma_info->bdf, pci_name(qdma_dev->pdev),
             sizeof(qdma_info->bdf));
-    qdma_info->qsets_max = 0;
+    qdma_info->qsets_max = SLASH_QDMA_MAX_QPAIRS;
     qdma_info->msix_qvecs = 0;
     qdma_info->vf_max = 0;
     qdma_info->caps = 0;
