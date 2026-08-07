@@ -104,7 +104,6 @@ struct FakeBackend {
     std::vector<std::string> qpairOps;
     std::atomic<dmabuf_registry*> lockProbeRegistry{nullptr};
     std::atomic<bool> registryLockHeldDuringDel{false};
-    std::atomic<bool> registryLockHeldDuringTransfer{false};
     std::mutex mutex;
     std::condition_variable condition;
 };
@@ -290,12 +289,6 @@ ssize_t fakeTransfer(int, int, uint64_t offset, uint64_t deviceAddress,
     backend->transferDeviceAddress = deviceAddress;
     backend->transferLength = length;
     backend->transferDirection = direction;
-    if (dmabuf_registry* probe = backend->lockProbeRegistry.load()) {
-        if (pthread_mutex_trylock(&probe->lock) == 0)
-            pthread_mutex_unlock(&probe->lock);
-        else
-            backend->registryLockHeldDuringTransfer = true;
-    }
     if (backend->blockTransfer) {
         std::unique_lock lock(backend->mutex);
         backend->transferEntered = true;
@@ -438,6 +431,41 @@ class RegistryTest : public ::testing::Test {
     static void waitForJob() {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+
+    /*
+     * Takes the registry lock from a thread of its own, which is what the
+     * event loop has to do to serve anyone else while a transfer is in
+     * flight.  Hold the transfer open inside the backend for as long as the
+     * answer is wanted, and release it before this goes out of scope,
+     * because the destructor joins.
+     */
+    class RegistryLockProbe {
+      public:
+        explicit RegistryLockProbe(dmabuf_registry* registry)
+            : thread_([this, registry] {
+                  (void) pthread_mutex_lock(&registry->lock);
+                  (void) pthread_mutex_unlock(&registry->lock);
+                  taken_.store(true);
+              }) {}
+
+        ~RegistryLockProbe() { thread_.join(); }
+
+        /** Whether the lock came free rather than blocking indefinitely. */
+        bool lockCameFree() {
+            /* Nothing is being waited for here except an uncontended mutex,
+             * because the transfer is parked, so this needs none of the
+             * headroom a wait on a running job does. */
+            auto end = std::chrono::steady_clock::now() +
+                       std::chrono::seconds(5);
+            while (!taken_.load() && std::chrono::steady_clock::now() < end)
+                waitForJob();
+            return taken_.load();
+        }
+
+      private:
+        std::atomic<bool> taken_{false};
+        std::thread thread_;
+    };
 
     template <typename Predicate>
     void waitForBackend(Predicate predicate, const char* description) {
@@ -674,22 +702,28 @@ TEST_F(RegistryTest, TransferCompletesExactlyAndRejectsConcurrentUse)
     ASSERT_EQ(waitForResult(1, &registration), VRTD_RET_OK);
     auto request = transferRequest(registration.registration_token);
     backend_.blockTransfer = true;
-    backend_.lockProbeRegistry = registry_;
 
     ASSERT_EQ(dmabuf_registry_transfer_start(
                   registry_, 1, &request, &lastTicket_), VRTD_RET_OK);
     waitForBackend([this] { return backend_.transferEntered; },
                    "transfer did not enter backend");
-    EXPECT_EQ(dmabuf_registry_transfer_start(
-                  registry_, 1, &request, &lastTicket_), VRTD_RET_BUSY);
-    EXPECT_EQ(dmabuf_registry_unregister_start(
-                  registry_, 1, registration.registration_token,
-                  &lastTicket_), VRTD_RET_BUSY);
     {
-        std::lock_guard lock(backend_.mutex);
-        backend_.allowTransfer = true;
+        /* The transfer is now stopped inside the backend, which is the state
+         * the event loop has to be able to serve other clients through. */
+        RegistryLockProbe probe(registry_);
+        EXPECT_TRUE(probe.lockCameFree())
+            << "the registry lock was held while the transfer blocked";
+        EXPECT_EQ(dmabuf_registry_transfer_start(
+                      registry_, 1, &request, &lastTicket_), VRTD_RET_BUSY);
+        EXPECT_EQ(dmabuf_registry_unregister_start(
+                      registry_, 1, registration.registration_token,
+                      &lastTicket_), VRTD_RET_BUSY);
+        {
+            std::lock_guard lock(backend_.mutex);
+            backend_.allowTransfer = true;
+        }
+        backend_.condition.notify_all();
     }
-    backend_.condition.notify_all();
     vrtd_resp_dmabuf_transfer response{};
     EXPECT_EQ(waitForTransfer(&response), VRTD_RET_OK);
     EXPECT_EQ(response.request_cookie, request.request_cookie);
@@ -698,8 +732,6 @@ TEST_F(RegistryTest, TransferCompletesExactlyAndRejectsConcurrentUse)
     EXPECT_EQ(backend_.transferDeviceAddress, request.device_address);
     EXPECT_EQ(backend_.transferLength, request.length);
     EXPECT_EQ(backend_.transferDirection, SLASH_QDMA_XFER_C2H);
-    EXPECT_FALSE(backend_.registryLockHeldDuringTransfer.load());
-    backend_.lockProbeRegistry = nullptr;
     EXPECT_EQ(unregisterBuffer(1, registration.registration_token),
               VRTD_RET_OK);
 }
