@@ -262,8 +262,11 @@ static int slash_hotplug_handle_toggle_sbr(const char *bdf)
      * pair.  pci_find_bus() does not pin the returned pci_bus; without the
      * lock, a concurrent bus removal could free ep_bus between the lookup and
      * the dev_get, turning ep_bus->self into a use-after-free.  The lock is
-     * dropped before pci_bridge_secondary_bus_reset() to avoid deadlocking
-     * with the PCI slot lock that the reset function acquires internally.
+     * dropped before pci_bridge_secondary_bus_reset() because that call sleeps
+     * for over a second waiting for the secondary bus, and this lock is global:
+     * holding it that long would stall PCI hotplug for every device on the
+     * machine.  It takes no lock of its own, so there is nothing to deadlock
+     * against.
      */
     pr_info("slash_hotplug: toggle_sbr: looking up bus (domain=%04x bus=%02x)\n",
             domain, bus_nr);

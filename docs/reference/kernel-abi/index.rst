@@ -97,8 +97,10 @@ the same qpair, is safe but offers no throughput benefit over a single-threaded 
 parallel I/O, allocate multiple qpairs via ``QPAIR_ADD`` and distribute transfers across them.
 
 Hotplug ioctls from multiple processes serialize on ``pci_lock_rescan_remove()``.
-``TOGGLE_SBR`` drops this lock before calling ``pci_bridge_secondary_bus_reset()`` to avoid
-deadlock with the PCI slot lock.
+``TOGGLE_SBR`` drops this lock before calling ``pci_bridge_secondary_bus_reset()``, because that
+call sleeps for over a second and the lock is global: holding it for that long would stall PCI
+hotplug for every device on the machine. Two ``TOGGLE_SBR`` callers are therefore not serialized
+against each other while the reset itself is in progress.
 
 Card information and BARs: ``/dev/slash_ctl<N>``
 ================================================
