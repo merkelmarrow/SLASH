@@ -50,7 +50,7 @@ The default configuration defines two roles:
    qdma = yes
    buffer = yes
    dmabuf = yes
-  raw-mem-access = yes
+   raw-mem-access = yes
    design-write = yes
    clock = yes
    pcie-hotplug = yes
