@@ -9,3 +9,7 @@ vrtd::DmabufRegistration
 .. doxygenclass:: vrtd::DmabufRegistration
    :project: libvrtdpp
    :members:
+
+.. doxygenclass:: vrtd::DmabufTransferError
+   :project: libvrtdpp
+   :members:

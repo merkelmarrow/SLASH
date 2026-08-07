@@ -15,6 +15,7 @@ Task-oriented recipes for common operations.
    use-multiple-boards
    set-clock-frequency
    chain-streaming-kernels
+   transfer-into-a-dmabuf
    benchmark-memory
    build-from-source
    use-cmake-modules

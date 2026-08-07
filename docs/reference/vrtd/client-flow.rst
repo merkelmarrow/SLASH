@@ -302,10 +302,45 @@ started.
 
 The two permissions authorise creation of the connection-scoped registration
 capability. Possession of that capability on the same connection authorises
-unregister without another role lookup. Reloading the
+transfer and unregister operations without another role lookup. Reloading the
 configuration affects new registrations but does not revoke capabilities that
 were already issued. Unregister, disconnect, device reset or removal, and
 daemon shutdown revoke them.
+
+Transferring device data
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Send ``DMABUF_TRANSFER`` with no file descriptor to move data from a device
+address into a registered dma-buf range. The request carries the opaque
+registration token, offset within the registered range, exact length,
+direction, device address and an opaque 64-bit request cookie. The response
+echoes the cookie and reports the exact number of bytes completed.
+
+Only synchronous C2H transfers are supported. H2C returns
+``VRTD_RET_UNSUPPORTED``. Async, batch, persistent mapping, mmap and io_uring
+operations are not exposed. Offset and length are validated against the
+registered logical range with overflow-safe arithmetic. The device address
+must also admit an overflow-safe end address. Length is limited to ``INT_MAX``
+because libslash returns completed bytes through the signed ``ioctl`` result.
+
+One transfer may run on a registration at a time. A second transfer or an
+unregister request for the same registration returns ``VRTD_RET_BUSY`` until
+the accepted transfer completes. Exact completion returns ``VRTD_RET_OK``.
+``VRTD_RET_TRANSFER_FAILED`` returns the known completed byte count. The
+current imported-buffer kernel path enforces exact completion and reports a
+hardware short as ``-EIO``, so that case reports zero known completed bytes.
+Device-loss, busy and unsupported backend failures retain their corresponding
+typed vrtd return codes and carry no transfer response body.
+
+The request cookie is application-defined and is not an authority or sequence
+number. It is echoed unchanged so a submitter can correlate completion. This
+is separate from the socket header sequence number and is suitable for a
+future mailbox producer using the same registration handle and generation.
+
+The client never receives the QDMA control descriptor, transfer queue
+descriptor, queue identifier, registered buffer descriptor, IOVA or daemon
+pointer. vrtd owns the queue pair and executes the blocking ioctl on a detached
+registry job so the event loop remains responsive.
 
 Registration tokens
 ~~~~~~~~~~~~~~~~~~~
@@ -324,9 +359,11 @@ Connection and device lifetime
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Disconnecting a client revokes all of that connection's registrations. A
-revoked registration can continue draining an accepted import or close
-operation, but it cannot be used again. Its imported descriptor and device
-endpoint remain owned until completion.
+revoked registration can continue draining an accepted import, transfer or
+close operation, but it cannot be used again. Accepted transfers are not
+cancelled because the synchronous QDMA backend has no safe cancellation
+contract. Their imported descriptor and device endpoint remain owned until
+completion.
 
 Direct hotplug and removal requests return ``VRTD_RET_BUSY`` while the target
 device has registrations, including registrations still draining cleanup. Retry
@@ -341,11 +378,12 @@ device has been rediscovered.
 Scope and compatibility
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-This protocol revision provides registration and revocation.
+This protocol revision provides registration, synchronous C2H transfer and
+revocation.
 
 Applications should use the typed client helpers rather than assembling these
-messages by hand. libvrtd provides ``vrtd_dmabuf_register()`` and
-``vrtd_dmabuf_unregister()``. libvrtdpp wraps
+messages by hand. libvrtd provides ``vrtd_dmabuf_register()``,
+``vrtd_dmabuf_transfer_c2h()`` and ``vrtd_dmabuf_unregister()``. libvrtdpp wraps
 them in ``vrtd::Session::registerDmabuf()``, which returns an owning
 ``vrtd::DmabufRegistration``. The raw request path remains available for
 protocol testing.
@@ -355,9 +393,10 @@ library closes it, and closing it after a successful registration does not
 revoke the registration, because the daemon holds its own reference.
 
 ``vrtd::Session`` serialises requests on a lock it holds for the whole
-exchange, so a request issued from another thread waits for the first to
-complete. The C helpers do not lock, and a connection shared between threads
-is rejected rather than serialised. See `Thread Safety`_.
+exchange, so a second transfer issued from another thread waits for the first
+to complete rather than returning ``VRTD_RET_BUSY``. The C helpers do not
+lock, and a connection shared between threads is rejected rather than
+serialised. See `Thread Safety`_.
 
 Incompatible changes use new opcodes. Existing opcodes continue to require
 their exact documented request layouts.
