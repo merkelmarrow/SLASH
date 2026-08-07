@@ -23,8 +23,8 @@
  *
  * Not installed. The guard is how libvrtdpp reaches a session's descriptor,
  * and it is deliberately out of reach of anything linking against the library:
- * the lock it takes is not recursive, so code holding one that then made
- * another request on the same session would deadlock against itself.
+ * the lock it takes is not recursive, so code holding one that then destroys a
+ * DmabufRegistration on the same session would deadlock against itself.
  */
 
 #ifndef VRTD_LIBVRTDPP_CONNECTION_GUARD_HPP

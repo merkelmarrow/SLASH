@@ -34,6 +34,25 @@ struct SessionConnection;
 }
 
 /**
+ * @brief Thrown when a dma-buf transfer fails after partial progress.
+ *
+ * Carries the byte count the daemon reported, which a plain #vrtd::Error
+ * cannot express.
+ */
+class DmabufTransferError : public Error {
+public:
+    DmabufTransferError(vrtd_ret errorCode, uint64_t bytesCompleted) noexcept;
+
+    /**
+     * @brief Bytes the daemon knows completed before the failure.
+     */
+    uint64_t getBytesCompleted() const noexcept { return bytesCompleted; }
+
+private:
+    uint64_t bytesCompleted;
+};
+
+/**
  * @brief RAII handle for a dma-buf range registered with a device.
  *
  * Obtained from @c Session::registerDmabuf(). Destruction releases the
@@ -108,6 +127,26 @@ public:
      * @brief Whether the handle has been released and owns nothing.
      */
     bool isReleased() const noexcept { return released; }
+
+    /**
+     * @brief Transfer device data into the registered range.
+     *
+     * @param deviceAddress Device-side source address.
+     * @param offset        Byte offset within the registered range.
+     * @param length        Non-zero transfer length in bytes.
+     * @param requestCookie Opaque value echoed back by the daemon.
+     * @return Bytes completed, always equal to @p length on success.
+     *
+     * @throws vrtd::DmabufTransferError if the transfer failed, carrying the
+     *         bytes the daemon knows completed.
+     * @throws vrtd::Error on any other failure, including
+     *         @c VRTD_RET_BAD_LIB_CALL when the handle is already released or
+     *         its session is gone.
+     */
+    uint64_t transferC2H(uint64_t deviceAddress,
+                         uint64_t offset,
+                         uint64_t length,
+                         uint64_t requestCookie = 0);
 
     /**
      * @brief Release the registration.

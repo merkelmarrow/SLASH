@@ -37,6 +37,13 @@
 
 namespace vrtd {
 
+DmabufTransferError::DmabufTransferError(vrtd_ret errorCode,
+                                         uint64_t bytesCompleted) noexcept
+    : Error(errorCode)
+    , bytesCompleted(bytesCompleted)
+{
+}
+
 DmabufRegistration::DmabufRegistration(
     std::weak_ptr<detail::SessionConnection> connection,
     uint32_t deviceNum,
@@ -120,6 +127,36 @@ vrtd_ret DmabufRegistration::release()
     }
 
     return ret;
+}
+
+uint64_t DmabufRegistration::transferC2H(uint64_t deviceAddress,
+                                         uint64_t offset,
+                                         uint64_t length,
+                                         uint64_t requestCookie)
+{
+    if (released) {
+        throw Error(VRTD_RET_BAD_LIB_CALL);
+    }
+
+    std::shared_ptr<detail::SessionConnection> owner = connection.lock();
+    if (!owner) {
+        throw Error(VRTD_RET_BAD_LIB_CALL);
+    }
+
+    detail::ConnectionGuard guard(owner);
+
+    uint64_t bytesCompleted = 0;
+    vrtd_ret ret = vrtd_dmabuf_transfer_c2h(guard.fd(), &registration,
+                                            deviceAddress, offset, length,
+                                            requestCookie, &bytesCompleted);
+    if (ret == VRTD_RET_TRANSFER_FAILED) {
+        throw DmabufTransferError(ret, bytesCompleted);
+    }
+    if (ret != VRTD_RET_OK) {
+        throw Error(ret);
+    }
+
+    return bytesCompleted;
 }
 
 void DmabufRegistration::unregister()

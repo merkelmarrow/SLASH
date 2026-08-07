@@ -130,6 +130,14 @@ class DmabufRegistrationTest : public ::testing::Test {
         queueResponse(VRTD_RET_OK, &body, sizeof(body));
     }
 
+    void queueTransfer(uint16_t ret, uint64_t cookie, uint64_t completed) {
+        vrtd_resp_dmabuf_transfer body = {
+            .request_cookie = cookie,
+            .bytes_completed = completed,
+        };
+        queueResponse(ret, &body, sizeof(body));
+    }
+
     CapturedRequest takeRequest() { return scriptedPeer_.takeRequest(); }
 
     std::vector<uint16_t> takeOpcodes() { return scriptedPeer_.takeOpcodes(); }
@@ -320,6 +328,100 @@ TEST_F(DmabufRegistrationTest, SelfMoveAssignKeepsRegistration)
     queueUnregister();
 }
 
+TEST_F(DmabufRegistrationTest, TransferReturnsCompletedBytes)
+{
+    vrtd::Session session = makeSession();
+    vrtd::Device device = makeDevice(session);
+    vrtd::DmabufRegistration registration = makeRegistration(session, device);
+
+    queueTransfer(VRTD_RET_OK, 0xfeed, 4096);
+    EXPECT_EQ(registration.transferC2H(0x1000, 0, 4096, 0xfeed), 4096u);
+
+    CapturedRequest captured = takeRequest();
+    ASSERT_EQ(captured.header.opcode, VRTD_REQ_DMABUF_TRANSFER);
+    auto* request =
+        reinterpret_cast<vrtd_req_dmabuf_transfer*>(captured.body.data());
+    EXPECT_EQ(request->direction, VRTD_DMABUF_TRANSFER_C2H);
+    EXPECT_EQ(request->device_address, 0x1000u);
+    EXPECT_EQ(request->length, 4096u);
+    EXPECT_EQ(request->registration_token.handle, 3u);
+
+    queueUnregister();
+}
+
+TEST_F(DmabufRegistrationTest, FailedTransferCarriesByteCount)
+{
+    vrtd::Session session = makeSession();
+    vrtd::Device device = makeDevice(session);
+    vrtd::DmabufRegistration registration = makeRegistration(session, device);
+
+    queueTransfer(VRTD_RET_TRANSFER_FAILED, 7, 2048);
+
+    bool caught = false;
+    try {
+        (void)registration.transferC2H(0x1000, 0, 4096, 7);
+    } catch (const vrtd::DmabufTransferError& error) {
+        caught = true;
+        EXPECT_EQ(error.getErrorCode(), VRTD_RET_TRANSFER_FAILED);
+        EXPECT_EQ(error.getBytesCompleted(), 2048u);
+    }
+    EXPECT_TRUE(caught);
+
+    (void)takeRequest();
+    queueUnregister();
+}
+
+TEST_F(DmabufRegistrationTest, FailedTransferIsCatchableAsError)
+{
+    vrtd::Session session = makeSession();
+    vrtd::Device device = makeDevice(session);
+    vrtd::DmabufRegistration registration = makeRegistration(session, device);
+
+    queueTransfer(VRTD_RET_TRANSFER_FAILED, 7, 0);
+    EXPECT_EQ(codeOf([&] { (void)registration.transferC2H(0x1000, 0, 4096, 7); }),
+              VRTD_RET_TRANSFER_FAILED);
+
+    (void)takeRequest();
+    queueUnregister();
+}
+
+TEST_F(DmabufRegistrationTest, TransferAfterUnregisterThrowsBadLibCall)
+{
+    vrtd::Session session = makeSession();
+    vrtd::Device device = makeDevice(session);
+    vrtd::DmabufRegistration registration = makeRegistration(session, device);
+
+    queueUnregister();
+    registration.unregister();
+
+    EXPECT_EQ(codeOf([&] { (void)registration.transferC2H(0x1000, 0, 4096, 1); }),
+              VRTD_RET_BAD_LIB_CALL);
+    EXPECT_EQ(takeOpcodes(),
+              std::vector<uint16_t>{VRTD_REQ_DMABUF_UNREGISTER});
+}
+
+TEST_F(DmabufRegistrationTest, TransferPropagatesWireErrors)
+{
+    vrtd::Session session = makeSession();
+    vrtd::Device device = makeDevice(session);
+    vrtd::DmabufRegistration registration = makeRegistration(session, device);
+
+    const uint16_t codes[] = {
+        VRTD_RET_BUSY, VRTD_RET_UNSUPPORTED, VRTD_RET_INVALID_ARGUMENT,
+        VRTD_RET_STALE_REGISTRATION_TOKEN,
+    };
+    for (uint16_t code : codes) {
+        queueError(code);
+        EXPECT_EQ(codeOf([&] {
+                      (void)registration.transferC2H(0x1000, 0, 4096, 1);
+                  }),
+                  code);
+        (void)takeRequest();
+    }
+
+    queueUnregister();
+}
+
 TEST_F(DmabufRegistrationTest, RegisterPropagatesAuthError)
 {
     vrtd::Session session = makeSession();
@@ -359,10 +461,27 @@ TEST_F(DmabufRegistrationTest, SessionClosedBeforeRegistrationIsSafe)
 
     session.close();
 
+    EXPECT_EQ(codeOf([&] { (void)registration.transferC2H(0x1000, 0, 4096, 1); }),
+              VRTD_RET_BAD_LIB_CALL);
     EXPECT_EQ(codeOf([&] { registration.unregister(); }),
               VRTD_RET_BAD_LIB_CALL);
     EXPECT_TRUE(registration.isReleased());
     EXPECT_EQ(takeOpcodes(), std::vector<uint16_t>{});
+}
+
+TEST_F(DmabufRegistrationTest, RegistrationSurvivesSessionMove)
+{
+    vrtd::Session first = makeSession();
+    vrtd::Device device = makeDevice(first);
+    vrtd::DmabufRegistration registration = makeRegistration(first, device);
+
+    vrtd::Session second(std::move(first));
+
+    queueTransfer(VRTD_RET_OK, 1, 4096);
+    EXPECT_EQ(registration.transferC2H(0x1000, 0, 4096, 1), 4096u);
+    (void)takeRequest();
+
+    queueUnregister();
 }
 
 TEST_F(DmabufRegistrationTest, RegisterOnClosedSessionSendsNothing)

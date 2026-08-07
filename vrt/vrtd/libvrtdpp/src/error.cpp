@@ -78,6 +78,9 @@ const char *Error::what() const noexcept {
     case VRTD_RET_QUOTA_EXCEEDED:
         return "Dma-buf registration quota exceeded";
 
+    case VRTD_RET_TRANSFER_FAILED:
+        return "Dma-buf transfer failed";
+
     case VRTD_RET_RESPONSE_MISMATCH:
         return "Daemon reply did not answer this request. Connection shut down";
 
